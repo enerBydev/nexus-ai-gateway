@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::config::{Config, ModelRoute};
-    use crate::models::anthropic::{AnthropicRequest, ContentBlock, Message, MessageContent};
+    use crate::models::anthropic::{AnthropicRequest, ContentBlock, Message, MessageContent, Tool};
     use crate::reasoning::transducer::normalize_full;
     use crate::transform::anthropic_to_openai;
     use serde_json::json;
@@ -68,6 +68,90 @@ mod tests {
             },
         );
         config
+    }
+
+    fn request_with_tools(tools: Vec<Tool>) -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![],
+            max_tokens: 4096,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: Some(tools),
+            system: None,
+            metadata: None,
+            extra: json!({}),
+        }
+    }
+
+    fn web_search_provider_tool() -> Tool {
+        Tool {
+            name: "web_search".to_string(),
+            description: None,
+            input_schema: json!(null),
+            tool_type: Some("web_search_20250305".to_string()),
+        }
+    }
+
+    #[test]
+    fn anthropic_provider_tool_omits_input_schema() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::Anthropic;
+        let result = anthropic_to_openai(
+            request_with_tools(vec![web_search_provider_tool()]),
+            &config,
+            "default",
+        )
+        .expect("native Anthropic provider tool should pass through");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        let tool = &body["tools"][0];
+
+        assert_eq!(tool["type"], "web_search_20250305");
+        assert_eq!(tool["name"], "web_search");
+        assert!(tool.get("input_schema").is_none());
+        assert!(tool.get("function").is_none());
+    }
+
+    #[test]
+    fn openai_provider_tool_fails_closed_before_upstream() {
+        let error = anthropic_to_openai(
+            request_with_tools(vec![web_search_provider_tool()]),
+            &test_config(),
+            "default",
+        )
+        .expect_err("OpenAI cannot represent an Anthropic provider tool");
+
+        match error {
+            crate::error::ProxyError::Transform(message) => {
+                assert!(message.contains("web_search_20250305"));
+                assert!(message.contains("not supported"));
+            }
+            other => panic!("expected Transform error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_tool_with_null_schema_uses_fallback() {
+        let result = anthropic_to_openai(
+            request_with_tools(vec![Tool {
+                name: "WebSearch".to_string(),
+                description: None,
+                input_schema: json!(null),
+                tool_type: None,
+            }]),
+            &test_config(),
+            "default",
+        )
+        .expect("function tools retain the compatibility fallback");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        let tool = &body["tools"][0];
+
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["function"]["name"], "WebSearch");
+        assert_eq!(tool["function"]["parameters"]["type"], "object");
     }
 
     #[test]
