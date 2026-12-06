@@ -19,7 +19,7 @@ pub(crate) fn find_web_fetch_in_response(
 ) -> Option<(String, String, serde_json::Value)> {
     for content in &resp.content {
         if let anthropic::ResponseContent::ToolUse { id, name, input, .. } = content {
-            if web_fetch::is_web_fetch_tool(name) {
+            if web_fetch::is_web_fetch_server_tool(name) {
                 return Some((id.clone(), name.clone(), input.clone()));
             }
         }
@@ -237,5 +237,39 @@ pub(crate) async fn handle_non_streaming(
             final_output_tokens,
         );
         return Ok(response);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response_with_tool(name: &str) -> anthropic::AnthropicResponse {
+        anthropic::AnthropicResponse {
+            id: "msg_test".to_string(),
+            response_type: "message".to_string(),
+            role: "assistant".to_string(),
+            content: vec![anthropic::ResponseContent::ToolUse {
+                content_type: "tool_use".to_string(),
+                id: "toolu_test".to_string(),
+                name: name.to_string(),
+                input: serde_json::json!({"url": "https://example.com"}),
+            }],
+            model: "claude-sonnet-4-6".to_string(),
+            stop_reason: Some("tool_use".to_string()),
+            stop_sequence: None,
+            usage: anthropic::Usage::default(),
+        }
+    }
+
+    #[test]
+    fn client_web_fetch_is_returned_to_harness() {
+        assert!(find_web_fetch_in_response(&response_with_tool("WebFetch")).is_none());
+    }
+
+    #[test]
+    fn anthropic_web_fetch_server_tool_is_detected() {
+        let found = find_web_fetch_in_response(&response_with_tool("web_fetch_20250910"));
+        assert!(found.is_some());
     }
 }
