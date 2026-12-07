@@ -211,6 +211,7 @@ flowchart TB
 | `WEB_FETCH_ENABLED` | `true` | Enable WebFetch interception |
 | `WEB_FETCH_MAX_RETRIES` | `3` | Retries for WebFetch failures |
 | `WEB_FETCH_TIMEOUT_SECS` | `15` | Timeout for WebFetch requests |
+| `NEXUS_DUMP_REQUESTS` | `false` | With `VERBOSE`, dump full request bodies (prompts included; metadata identifiers redacted). Keep off for shared logs |
 
 #### Circuit Breaker
 
