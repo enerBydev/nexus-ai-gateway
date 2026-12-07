@@ -91,8 +91,11 @@ pub enum ConfigAction {
     Set {
         /// Configuration key (e.g. PORT, UPSTREAM_API_KEY, MODEL_MAP_claude_opus_4_6)
         key: String,
-        /// New value
-        value: String,
+        /// New value. Omit to read it from stdin (keeps secrets out of argv/history).
+        value: Option<String>,
+        /// Read the value from a file instead of argv/stdin.
+        #[arg(long, value_name = "FILE", conflicts_with = "value")]
+        from_file: Option<std::path::PathBuf>,
     },
     /// Test configuration (validate connectivity + model availability)
     Test,
