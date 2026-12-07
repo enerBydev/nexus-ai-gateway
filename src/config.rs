@@ -183,7 +183,7 @@ impl Config {
     /// Load environment variables into a HashMap from process env and .env files
     /// Values from later files override earlier ones
     fn load_env_to_map(custom_path: Option<PathBuf>) -> Result<HashMap<String, String>> {
-        let mut map: HashMap<String, String> = env::vars().collect();
+        let mut map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
 
         for path in Self::env_file_paths(custom_path) {
             if path.exists() {
@@ -201,6 +201,12 @@ impl Config {
     /// Helper to get a value from the env map
     fn get_from_map(map: &HashMap<String, String>, key: &str) -> Option<String> {
         map.get(key).cloned()
+    }
+
+    /// Convert one OS environment entry for the config map.
+    /// Non-UTF-8 keys/values are replaced lossily instead of aborting configuration.
+    fn lossy_env_entry((key, value): (std::ffi::OsString, std::ffi::OsString)) -> (String, String) {
+        (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())
     }
 
     /// Resolve a secret using the `*_FILE` convention (Issue #115).
@@ -736,7 +742,7 @@ impl Config {
     ///
     /// Precedence (BY DESIGN): shell environment wins over .env file values.
     /// `load_dotenv()` uses dotenvy which does NOT override existing env vars,
-    /// so after loading, `env::vars()` contains both shell and .env values with
+    /// so after loading, the process environment contains both shell and .env values with
     /// shell taking precedence. This differs from `reload()` where .env wins
     /// (see `load_env_to_map` which overlays .env on top of process env).
     pub fn from_env_with_path(custom_path: Option<PathBuf>) -> Result<Self> {
@@ -749,7 +755,7 @@ impl Config {
         }
 
         // Step 2: Collect process env into map (now includes .env, with shell precedence)
-        let map: HashMap<String, String> = env::vars().collect();
+        let map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
 
         // Step 3: Parse config from the unified map (single source of truth)
         let mut config = Self::from_map(&map)?;
@@ -932,6 +938,22 @@ mod tests {
         map.insert("UPSTREAM_API_KEY".to_string(), "test-key".to_string());
         map.insert("NEXUS_UPSTREAM_TYPE".to_string(), "nim".to_string());
         map
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lossy_env_entry_handles_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let key = OsString::from_vec(b"BAD_\xff".to_vec());
+        let value = OsString::from_vec(b"value_\xfe".to_vec());
+        let (key, value) = Config::lossy_env_entry((key, value));
+
+        assert!(key.starts_with("BAD_"), "{key}");
+        assert!(value.starts_with("value_"), "{value}");
+        assert!(key.contains('\u{fffd}'), "{key}");
+        assert!(value.contains('\u{fffd}'), "{value}");
     }
 
     #[test]
