@@ -567,6 +567,7 @@ mod validation_tests {
             disable_health_check: true,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 
@@ -598,7 +599,7 @@ mod validation_tests {
             Extension(None::<crate::telemetry::TelemetryContext>),
             axum::http::HeaderMap::new(),
             ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))),
-            Json(req),
+            Ok(Json(req)),
         )
         .await
         .expect_err("invalid request must not reach an upstream");

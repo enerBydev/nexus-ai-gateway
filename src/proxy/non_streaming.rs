@@ -271,12 +271,16 @@ mod tests {
 
     #[test]
     fn client_web_fetch_is_returned_to_harness() {
-        assert!(find_web_fetch_in_response(&response_with_tool("WebFetch")).is_none());
+        assert!(find_web_fetch_in_response(&response_with_tool("WebFetch"), true).is_none());
     }
 
     #[test]
     fn anthropic_web_fetch_server_tool_is_detected() {
-        let found = find_web_fetch_in_response(&response_with_tool("web_fetch_20250910"));
+        let found = find_web_fetch_in_response(&response_with_tool("web_fetch_20250910"), true);
         assert!(found.is_some());
+        assert!(
+            find_web_fetch_in_response(&response_with_tool("web_fetch_20250910"), false).is_none(),
+            "disabled interception must preserve the tool_use"
+        );
     }
 }
