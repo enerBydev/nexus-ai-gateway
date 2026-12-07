@@ -155,6 +155,9 @@ pub struct Config {
     /// Issue #57: default budget_tokens for the AnthropicApi thinking mechanism.
     /// Used when the client does not send its own `thinking.budget_tokens`.
     pub thinking_budget_tokens: Option<u32>,
+    /// Maximum accepted request body. Large contexts exceed Axum's 2 MiB default.
+    /// Configurable via `MAX_REQUEST_BODY_BYTES` (default 32 MiB).
+    pub max_request_body_bytes: usize,
 }
 
 impl Config {
@@ -563,6 +566,12 @@ impl Config {
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
 
+        // Large-context requests exceed Axum's 2 MiB default body limit.
+        let max_request_body_bytes = Self::get_from_map(data, "MAX_REQUEST_BODY_BYTES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 1024)
+            .unwrap_or(32 * 1024 * 1024);
+
         // Dynamic context window mapping (Issue #28)
         let cc_model_context_windows = Self::get_from_map(data, "CC_MODEL_CONTEXT_WINDOWS")
             .map(|v| Self::parse_model_context_windows(&v))
@@ -691,6 +700,7 @@ impl Config {
             disable_health_check,
             disable_thinking_models,
             thinking_budget_tokens,
+            max_request_body_bytes,
         })
     }
 

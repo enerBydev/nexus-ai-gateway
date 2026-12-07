@@ -57,6 +57,10 @@ pub enum ProxyError {
     #[allow(dead_code)]
     #[error("Buffer overflow: {0}")]
     BufferOverflow(String),
+
+    /// Request body exceeded the configured limit, rejected before parsing/upstream.
+    #[error("Request body too large: {0}")]
+    RequestTooLarge(String),
 }
 
 /// Map HTTP status to Anthropic-native error type.
@@ -105,6 +109,7 @@ impl IntoResponse for ProxyError {
             ProxyError::StreamTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg, None),
             // v0.11.0: Buffer overflow -> 502 Bad Gateway (retryable)
             ProxyError::BufferOverflow(msg) => (StatusCode::BAD_GATEWAY, msg, None),
+            ProxyError::RequestTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg, None),
         };
 
         // Anthropic-native response format — CC recognizes these error types
@@ -148,6 +153,23 @@ impl IntoResponse for ProxyError {
         }
 
         response
+    }
+}
+
+/// Map Axum's JSON extractor rejection to an Anthropic-shaped proxy error.
+/// Without this, invalid/oversized bodies bypass NIG and CC receives plain-text
+/// 400/413/422 responses it cannot classify.
+pub(crate) fn json_rejection_to_proxy_error(
+    rejection: axum::extract::rejection::JsonRejection,
+) -> ProxyError {
+    use axum::extract::rejection::JsonRejection;
+    match rejection {
+        JsonRejection::BytesRejection(err) if err.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            ProxyError::RequestTooLarge(format!(
+                "{err} (raise MAX_REQUEST_BODY_BYTES if this context is legitimate)"
+            ))
+        }
+        other => ProxyError::Transform(format!("Invalid JSON request: {other}")),
     }
 }
 
