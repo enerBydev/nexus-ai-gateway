@@ -111,6 +111,43 @@ fn validate_request(req: &anthropic::AnthropicRequest) -> ProxyResult<()> {
     Ok(())
 }
 
+/// Full request dumps are opt-in: verbose logs alone must not expose prompts or metadata.
+fn dump_enabled(raw: Option<&str>) -> bool {
+    raw.map(|value| value == "1" || value.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
+/// Remove identifiers that must never reach logs, even in an explicit dump.
+fn redact_request_for_log(req: &mut anthropic::AnthropicRequest) {
+    if let Some(metadata) = req.metadata.as_mut().and_then(|value| value.as_object_mut()) {
+        for key in ["device_id", "user_id"] {
+            if metadata.contains_key(key) {
+                metadata
+                    .insert(key.to_string(), serde_json::Value::String("<redacted>".to_string()));
+            }
+        }
+    }
+}
+
+/// Content-free description of a request for normal verbose logs.
+fn request_log_summary(req: &anthropic::AnthropicRequest) -> String {
+    let tools = req.tools.as_ref().map_or(0, Vec::len);
+    let provider_tools = req.tools.as_ref().map_or(0, |tools| {
+        tools
+            .iter()
+            .filter(|tool| tool.tool_type.as_deref().is_some_and(|kind| kind != "function"))
+            .count()
+    });
+    format!(
+        "model={} messages={} tools={} provider_tools={} stream={} max_tokens={}",
+        req.model,
+        req.messages.len(),
+        tools,
+        provider_tools,
+        req.stream.unwrap_or(false),
+        req.max_tokens
+    )
+}
+
 /// Returns the context overflow threshold percentage (default: 90%).
 /// Aligned with CC's effective window after overhead subtraction (P5).
 /// Configurable via CC_OVERFLOW_THRESHOLD_PCT env var (range: 50-95).
@@ -294,17 +331,31 @@ pub async fn proxy_handler(
             serde_json::to_string(thinking).unwrap_or_default()
         );
     }
-    // Also log if budget_tokens is present anywhere in extra
+    if let Some(effort) = req
+        .extra
+        .get("output_config")
+        .and_then(|value| value.get("effort"))
+        .and_then(|v| v.as_str())
+    {
+        tracing::info!("🎚️ CC requested effort: {}", effort);
+    }
+    // Log field names only: `extra` can carry client metadata and prompt-adjacent values.
     tracing::debug!(
-        "📦 CC extra fields: {}",
-        serde_json::to_string(&req.extra).unwrap_or_default()
+        "📦 CC extra field names: {:?}",
+        req.extra.as_object().map(|object| object.keys().collect::<Vec<_>>()).unwrap_or_default()
     );
 
     if config.verbose {
-        tracing::trace!(
-            "Incoming Anthropic request: {}",
-            serde_json::to_string_pretty(&req).unwrap_or_default()
-        );
+        if dump_enabled(std::env::var("NEXUS_DUMP_REQUESTS").ok().as_deref()) {
+            let mut safe = req.clone();
+            redact_request_for_log(&mut safe);
+            tracing::trace!(
+                "Incoming Anthropic request (explicit dump; prompts included): {}",
+                serde_json::to_string_pretty(&safe).unwrap_or_default()
+            );
+        } else {
+            tracing::debug!("Incoming request summary: {}", request_log_summary(&req));
+        }
     }
 
     // Issue #88 P6 / #93: rescue Edit failures caused by CC Unicode normalization
@@ -686,6 +737,64 @@ mod json_rejection_tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["model"], "m");
+    }
+}
+
+#[cfg(test)]
+mod log_redaction_tests {
+    use super::*;
+
+    fn request() -> anthropic::AnthropicRequest {
+        anthropic::AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![anthropic::Message {
+                role: "user".to_string(),
+                content: anthropic::MessageContent::Text("TOP_SECRET_PROMPT".to_string()),
+                extra: serde_json::Value::Null,
+            }],
+            max_tokens: 64,
+            system: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: Some(true),
+            tools: None,
+            metadata: Some(serde_json::json!({
+                "device_id": "device-123",
+                "user_id": "user-123",
+                "trace": "keep"
+            })),
+            extra: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn dumps_are_opt_in() {
+        for raw in [None, Some("0"), Some("false"), Some("no")] {
+            assert!(!dump_enabled(raw), "{raw:?}");
+        }
+        for raw in [Some("1"), Some("true"), Some("TRUE")] {
+            assert!(dump_enabled(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_identifiers_are_redacted() {
+        let mut req = request();
+        redact_request_for_log(&mut req);
+        let metadata = req.metadata.expect("metadata");
+        assert_eq!(metadata["device_id"], "<redacted>");
+        assert_eq!(metadata["user_id"], "<redacted>");
+        assert_eq!(metadata["trace"], "keep");
+    }
+
+    #[test]
+    fn summary_contains_no_prompt_text() {
+        let summary = request_log_summary(&request());
+        assert!(!summary.contains("TOP_SECRET_PROMPT"));
+        assert!(summary.contains("messages=1"));
+        assert!(summary.contains("stream=true"));
     }
 }
 

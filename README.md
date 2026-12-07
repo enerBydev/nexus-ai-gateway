@@ -212,6 +212,7 @@ flowchart TB
 | `WEB_FETCH_MAX_RETRIES` | `3` | Retries for WebFetch failures |
 | `WEB_FETCH_TIMEOUT_SECS` | `15` | Timeout for WebFetch requests |
 | `MAX_REQUEST_BODY_BYTES` | `33554432` | Maximum accepted request body (32 MiB). Raise for very large contexts; rejects with an Anthropic `413 request_too_large` JSON error |
+| `NEXUS_DUMP_REQUESTS` | `false` | With `VERBOSE`, dump full request bodies (prompts included; metadata identifiers redacted). Keep off for shared logs |
 
 #### Circuit Breaker
 
