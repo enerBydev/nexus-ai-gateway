@@ -282,6 +282,8 @@ pub fn anthropic_to_openai(
             // Issue #35 Bug E / #90-B / #101: chat_template_kwargs resolved per-model.
             // Only ChatTemplate mechanism produces Some — Mistral/Devstral get None.
             chat_template_kwargs: activation.chat_template_kwargs.clone(),
+            // MaxSupported: exact target capability, not the Claude effort verbatim.
+            reasoning_effort: activation.reasoning_effort.clone(),
             // Issue #57: Anthropic-API thinking injection. Only AnthropicApi mechanism
             // produces Some — NIM/OpenAI/OpenRouter get None.
             thinking: activation.thinking.clone(),

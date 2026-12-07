@@ -71,6 +71,63 @@ mod tests {
     }
 
     #[test]
+    fn nemotron_uses_max_supported_effort_not_claude_level() {
+        for requested in ["medium", "high", "max"] {
+            let mut config = test_config();
+            config.model_map.insert(
+                "claude-sonnet-4-6".to_string(),
+                ModelRoute {
+                    upstream_name: "default".to_string(),
+                    target_model: "nvidia/nemotron-3-ultra-550b-a55b".to_string(),
+                    thinking_mechanism: None,
+                },
+            );
+            let req = AnthropicRequest {
+                model: "claude-sonnet-4-6".to_string(),
+                messages: vec![],
+                max_tokens: 4096,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                stop_sequences: None,
+                stream: None,
+                tools: None,
+                system: None,
+                metadata: None,
+                extra: json!({"output_config": {"effort": requested}}),
+            };
+
+            let result = anthropic_to_openai(req, &config, "default")
+                .expect("Nemotron transform should succeed");
+            let body = serde_json::to_value(result.request).expect("serialize request");
+            assert_eq!(body["reasoning_effort"], "high", "requested={requested}");
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        }
+    }
+
+    #[test]
+    fn unknown_effort_capability_does_not_forward_claude_level() {
+        let req = AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![],
+            max_tokens: 4096,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: None,
+            extra: json!({"output_config": {"effort": "max"}}),
+        };
+        let result =
+            anthropic_to_openai(req, &test_config(), "default").expect("transform should succeed");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn test_structured_output_translated_to_response_format() {
         // #126: CC headless mode sends output_config.format (json_schema). NEXUS must
         // translate it to an OpenAI response_format so NIM enforces the schema instead

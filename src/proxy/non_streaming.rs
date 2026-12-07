@@ -149,6 +149,11 @@ pub(crate) async fn handle_non_streaming(
                     if let Ok(val) = HeaderValue::from_str(&current_openai_req.model) {
                         response.headers_mut().insert("x-nexus-upstream-model", val);
                     }
+                    if let Some(effort) = &current_openai_req.reasoning_effort {
+                        if let Ok(val) = HeaderValue::from_str(effort) {
+                            response.headers_mut().insert("x-nexus-effort-effective", val);
+                        }
+                    }
                     return Ok(response);
                 }
 
@@ -219,6 +224,11 @@ pub(crate) async fn handle_non_streaming(
         // Issue #75: Expose actual upstream model
         if let Ok(val) = HeaderValue::from_str(&current_openai_req.model) {
             response.headers_mut().insert("x-nexus-upstream-model", val);
+        }
+        if let Some(effort) = &current_openai_req.reasoning_effort {
+            if let Ok(val) = HeaderValue::from_str(effort) {
+                response.headers_mut().insert("x-nexus-effort-effective", val);
+            }
         }
         // Issue #76: per-upstream-model metrics
         crate::telemetry::metrics::record_upstream_request(

@@ -26,6 +26,10 @@ pub struct OpenAIRequest {
     /// NIM/vLLM chat template kwargs for model-specific features (e.g. GLM5 thinking)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
+    /// OpenAI Chat Completions reasoning level, emitted only for targets with an exact
+    /// capability entry. Never forwarded from the Claude level blindly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Issue #57: Anthropic-API thinking injection for Anthropic-shaped upstreams.
     /// `thinking: {type: "enabled", budget_tokens: N}` — top-level sibling of max_tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
