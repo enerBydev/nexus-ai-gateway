@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.4] - 2026-12-07
+
+### Fixed
+- Bound model cardinality
+
+---
+
 ## [0.28.3] - 2026-12-07
 
 ### Changed
