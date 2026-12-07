@@ -20,6 +20,7 @@ pub mod non_streaming;
 pub mod overflow_tracker;
 pub mod rate_limit;
 pub mod retry;
+pub mod sse;
 pub mod streaming;
 pub mod token_scaling;
 
