@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.5] - 2026-12-07
+
+### Fixed
+- Patch serde_json advisories
+- Parse SSE incrementally and finalize once
+
+---
+
 ## [0.28.4] - 2026-12-07
 
 ### Fixed
