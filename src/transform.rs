@@ -113,32 +113,47 @@ pub fn anthropic_to_openai(
     // (global_max default) because no per-model identity is known in that path.
     let upstream_type = config.get_upstream_type(upstream_name);
 
-    // Try tiers 1-2 (model_map exact hit, family fallback) which don't need has_thinking
-    let (model, route_mechanism) = if let Some(route) = config.model_map.get(&req.model) {
-        tracing::info!(
-            "[PIN] Model map hit: {} -> {}:{}",
-            req.model,
-            route.upstream_name,
-            route.target_model
-        );
-        (route.target_model.clone(), route.thinking_mechanism)
-    } else if let Some((matched, route)) = best_family_match(&req.model, &config.model_map) {
-        tracing::warn!(
-            "[PIN] Model family fallback: {} -> {}:{} (no exact map; matched '{}' by family)",
-            req.model,
-            route.upstream_name,
-            route.target_model,
-            matched
-        );
-        (route.target_model.clone(), route.thinking_mechanism)
-    } else {
-        // Tier 3: no map hit — use global_max default (has_thinking=true)
-        let model = config.reasoning_model.clone().unwrap_or_else(|| req.model.clone());
-        tracing::info!("[PIN] Model fallback: {} -> default:{}", req.model, model);
-        (model, None)
-    };
+    // Tiers 1-2 resolve an explicit target and upstream. Tier 3 derives has_thinking from
+    // the target's mechanism before choosing REASONING_MODEL vs COMPLETION_MODEL, so the
+    // choice is made once and is the model actually sent upstream.
+    let (model, route_mechanism, resolved_upstream) =
+        if let Some(route) = config.model_map.get(&req.model) {
+            tracing::info!(
+                "[PIN] Model map hit: {} -> {}:{}",
+                req.model,
+                route.upstream_name,
+                route.target_model
+            );
+            (route.target_model.clone(), route.thinking_mechanism, route.upstream_name.clone())
+        } else if let Some((matched, route)) = best_family_match(&req.model, &config.model_map) {
+            tracing::warn!(
+                "[PIN] Model family fallback: {} -> {}:{} (no exact map; matched '{}' by family)",
+                req.model,
+                route.upstream_name,
+                route.target_model,
+                matched
+            );
+            (route.target_model.clone(), route.thinking_mechanism, route.upstream_name.clone())
+        } else {
+            let mechanism = config.resolve_thinking_mechanism(&req.model, upstream_type, None);
+            let has_thinking = mechanism != crate::config::ThinkingMechanism::None;
+            let model = if has_thinking {
+                config.reasoning_model.clone()
+            } else {
+                config.completion_model.clone()
+            }
+            .unwrap_or_else(|| req.model.clone());
+            tracing::info!(
+                "[PIN] Model fallback: {} -> default:{} (mechanism={}, thinking={})",
+                req.model,
+                model,
+                mechanism,
+                has_thinking
+            );
+            (model, None, "default".to_string())
+        };
 
-    // Now activate with the known target model
+    // Activate once for the model that will actually be sent upstream.
     let activation = crate::reasoning::activation::activate(
         upstream_type,
         &model,
@@ -147,11 +162,6 @@ pub fn anthropic_to_openai(
         req.extra.get("thinking"),
         req.max_tokens,
     );
-    let has_thinking = activation.has_thinking;
-
-    // For the full resolve (needed for upstream_name), use the original function
-    let (_model_check, _resolved_upstream) =
-        resolve_model_and_upstream(&req.model, has_thinking, config);
 
     // Convert messages
     let mut openai_messages = Vec::new();
@@ -202,7 +212,7 @@ pub fn anthropic_to_openai(
             None
         } else {
             // Determine the tool format based on upstream type
-            let tool_format = match config.get_upstream_type(upstream_name) {
+            let tool_format = match config.get_upstream_type(&resolved_upstream) {
                 crate::config::UpstreamType::Anthropic => openai::ToolFormat::Anthropic,
                 _ => openai::ToolFormat::OpenAI,
             };
@@ -290,7 +300,7 @@ pub fn anthropic_to_openai(
             // free-form prose (which made CC's headless verdict fail with "Execution error").
             response_format: structured_output_to_response_format(&req.extra),
         },
-        upstream_name: upstream_name.to_string(),
+        upstream_name: resolved_upstream,
     })
 }
 

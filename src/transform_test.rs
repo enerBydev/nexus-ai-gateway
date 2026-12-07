@@ -70,6 +70,62 @@ mod tests {
         config
     }
 
+    fn minimal_request(model: &str) -> AnthropicRequest {
+        AnthropicRequest {
+            model: model.to_string(),
+            messages: vec![Message {
+                role: "user".to_string(),
+                content: MessageContent::Text("hello".to_string()),
+                extra: json!({}),
+            }],
+            max_tokens: 64,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: None,
+            extra: json!({}),
+        }
+    }
+
+    #[test]
+    fn tier3_uses_completion_model_when_thinking_disabled() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::OpenAI;
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-sonnet-4-6"), &config, "default")
+            .expect("transform");
+        assert_eq!(result.request.model, "completion-x");
+    }
+
+    #[test]
+    fn tier3_uses_reasoning_model_when_thinking_enabled() {
+        let mut config = test_config();
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-sonnet-4-6"), &config, "default")
+            .expect("transform");
+        assert_eq!(result.request.model, "reasoning-x");
+    }
+
+    #[test]
+    fn explicit_route_wins_over_default_models() {
+        let mut config = test_config_with_model_map();
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-opus-4-6"), &config, "bigmodel")
+            .expect("transform");
+        assert_eq!(result.request.model, "z-ai/glm5");
+        assert_eq!(result.upstream_name, "bigmodel");
+    }
+
     #[test]
     fn test_structured_output_translated_to_response_format() {
         // #126: CC headless mode sends output_config.format (json_schema). NEXUS must
