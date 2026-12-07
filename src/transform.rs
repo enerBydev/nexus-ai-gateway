@@ -194,7 +194,7 @@ pub fn anthropic_to_openai(
     }
 
     // Convert tools
-    let tools = req.tools.and_then(|tools| {
+    let tools = if let Some(tools) = req.tools {
         let filtered: Vec<_> =
             tools.into_iter().filter(|t| t.tool_type.as_deref() != Some("BatchTool")).collect();
 
@@ -211,35 +211,52 @@ pub fn anthropic_to_openai(
                 filtered
                     .into_iter()
                     .map(|t| {
-                        let parameters = if t.input_schema.is_null() {
-                            if crate::web_fetch::is_web_fetch_tool(&t.name) {
-                                // B3: web_fetch is a server tool with no input_schema. Give the
-                                // NIM model a real `url` parameter so it emits {"url":"..."}
-                                // instead of an empty {} (which makes URL extraction fail).
-                                // NEXUS intercepts the call and executes the fetch inline.
-                                tracing::debug!(
-                                    "Tool '{}' is web_fetch — synthesizing url input schema",
-                                    t.name
-                                );
-                                json!({
-                                    "type": "object",
-                                    "properties": {
-                                        "url": { "type": "string", "description": "The URL to fetch" }
-                                    },
-                                    "required": ["url"]
-                                })
-                            } else {
-                                tracing::debug!(
-                                    "Tool '{}' has null input_schema, using default schema",
-                                    t.name
-                                );
-                                json!({ "type": "object", "properties": {}, "required": [] })
-                            }
+                        let is_provider_tool = matches!(
+                            t.tool_type.as_deref(),
+                            Some(kind) if kind != "BatchTool" && kind != "function"
+                        );
+                        if is_provider_tool && tool_format != openai::ToolFormat::Anthropic {
+                            return Err(ProxyError::Transform(format!(
+                                "Provider tool '{}' (type '{}') is not supported by OpenAI-compatible upstream '{}'",
+                                t.name,
+                                t.tool_type.as_deref().unwrap_or("unknown"),
+                                upstream_name
+                            )));
+                        }
+
+                        let parameters = if is_provider_tool {
+                            None
                         } else {
-                            ensure_valid_schema(clean_schema(t.input_schema))
+                            Some(if t.input_schema.is_null() {
+                                if crate::web_fetch::is_web_fetch_tool(&t.name) {
+                                    // B3: web_fetch is a server tool with no input_schema. Give the
+                                    // NIM model a real `url` parameter so it emits {"url":"..."}
+                                    // instead of an empty {} (which makes URL extraction fail).
+                                    // NEXUS intercepts the call and executes the fetch inline.
+                                    tracing::debug!(
+                                        "Tool '{}' is web_fetch — synthesizing url input schema",
+                                        t.name
+                                    );
+                                    json!({
+                                        "type": "object",
+                                        "properties": {
+                                            "url": { "type": "string", "description": "The URL to fetch" }
+                                        },
+                                        "required": ["url"]
+                                    })
+                                } else {
+                                    tracing::debug!(
+                                        "Tool '{}' has null input_schema, using default schema",
+                                        t.name
+                                    );
+                                    json!({ "type": "object", "properties": {}, "required": [] })
+                                }
+                            } else {
+                                ensure_valid_schema(clean_schema(t.input_schema))
+                            })
                         };
 
-                        openai::ToolSpec {
+                        Ok(openai::ToolSpec {
                             name: t.name,
                             description: t.description,
                             schema: parameters,
@@ -249,12 +266,14 @@ pub fn anthropic_to_openai(
                                 None
                             },
                             tool_format: tool_format.clone(),
-                        }
+                        })
                     })
-                    .collect(),
+                    .collect::<ProxyResult<Vec<_>>>()?,
             )
         }
-    });
+    } else {
+        None
+    };
 
     // Issue #57 (§8.2): when AnthropicApi thinking is active, force temperature and
     // top_p to None. The Anthropic Messages API requires temperature=1 (or omitted) when
