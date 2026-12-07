@@ -222,7 +222,8 @@ pub(crate) fn create_sse_stream(
 
         let mut permit_opt: Option<tokio::sync::OwnedSemaphorePermit> = Some(_permit);
 
-        let mut buffer = String::with_capacity(8192);
+        let mut sse = crate::proxy::sse::SseParser::new(MAX_SSE_BUFFER);
+        let mut finalized = false;
         let mut message_id = None;
         let mut current_model = None;
         let mut content_index = 0;
@@ -308,6 +309,7 @@ pub(crate) fn create_sse_stream(
                                     let stop_event = json!({"type": "message_stop"});
                                     yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
                                 }
+                                finalized = true;
                                 break;
                             }
                             continue; // ← Keep listening, don't break
@@ -339,6 +341,7 @@ pub(crate) fn create_sse_stream(
                     let stop_event = json!({"type": "message_stop"});
                     yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
                 }
+                finalized = true;
                 break;
             }
         };
@@ -349,18 +352,36 @@ pub(crate) fn create_sse_stream(
 
             match chunk {
                 Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    buffer.push_str(&text);
-
-                    if buffer.len() > MAX_SSE_BUFFER {
-                        tracing::error!("⛔ SSE buffer overflow: {} bytes exceeds {}MB limit — aborting stream",
-                            buffer.len(), MAX_SSE_BUFFER / 1024 / 1024);
+                    if let Err(err) = sse.push(&bytes) {
+                        let limit = match err {
+                            crate::proxy::sse::SseError::BufferOverflow { limit } => limit,
+                        };
+                        tracing::error!("⛔ SSE buffer overflow: limit {} bytes exceeded — aborting stream", limit);
+                        let error_event = json!({
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": "SSE buffer overflow: upstream event exceeded the configured limit."
+                            }
+                        });
+                        yield Ok(Bytes::from(format!("event: error\ndata: {}\n\n",
+                            serde_json::to_string(&error_event).unwrap_or_default())));
+                        if has_sent_message_start {
+                            if current_block_type.is_some() {
+                                let stop_block = json!({"type": "content_block_stop", "index": content_index});
+                                yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n",
+                                    serde_json::to_string(&stop_block).unwrap_or_default())));
+                            }
+                            let stop_event = json!({"type": "message_stop"});
+                            yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n",
+                                serde_json::to_string(&stop_event).unwrap_or_default())));
+                        }
+                        finalized = true;
                         break;
                     }
 
-                    while let Some(pos) = buffer.find("\n\n") {
-                        let line = buffer[..pos].to_string();
-                        buffer = buffer[pos + 2..].to_string();
+                    while let Some(event) = sse.next_event() {
+                        let line = event.to_legacy_block();
 
                         if line.trim().is_empty() {
                             continue;
@@ -447,7 +468,8 @@ pub(crate) fn create_sse_stream(
                                     if web_fetch_requests > 0 {
                                         saved_stop_reason = Some("end_turn".to_string());
                                     }
-                                    if let Some(ref stop) = saved_stop_reason {
+                                    let stop = saved_stop_reason.clone().unwrap_or_else(|| "end_turn".to_string());
+                                    {
                                         // Issue #40: split input into non-cached + cached portions.
                                         // Clamp cached to total (defensive against malformed upstream).
                                         let cached_input = accumulated_cached_tokens.min(accumulated_input_tokens);
@@ -485,10 +507,23 @@ pub(crate) fn create_sse_stream(
                                     let sse_data = format!("event: message_stop\ndata: {}\n\n",
                                         serde_json::to_string(&event).unwrap_or_default());
                                     yield Ok(Bytes::from(sse_data));
+                                    finalized = true;
                                     continue;
                                 }
 
-                                if let Ok(chunk) = serde_json::from_str::<openai::StreamChunk>(data) {
+                                let parsed_chunk = serde_json::from_str::<openai::StreamChunk>(data);
+                                if parsed_chunk.is_err() {
+                                    metrics::counter!(
+                                        "nexus_sse_dropped_events_total",
+                                        "reason" => "invalid_json"
+                                    )
+                                    .increment(1);
+                                    tracing::warn!(
+                                        "SSE event dropped: invalid JSON ({} bytes)",
+                                        data.len()
+                                    );
+                                }
+                                if let Ok(chunk) = parsed_chunk {
                                     if message_id.is_none() {
                                         message_id = Some(chunk.id.clone());
                                     }
@@ -560,6 +595,7 @@ pub(crate) fn create_sse_stream(
                                             // Clean stream termination
                                             let stop_event = json!({"type": "message_stop"});
                                             yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
+                                            finalized = true;
                                             break;
                                         }
                                     }
@@ -894,6 +930,9 @@ pub(crate) fn create_sse_stream(
                                                 let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
                                                     serde_json::to_string(&event).unwrap_or_default());
                                                 yield Ok(Bytes::from(sse_data));
+                                                // The block is closed: keep the EOF finalizer from closing it twice.
+                                                current_block_type = None;
+                                                content_index += 1;
                                             }
 
                                             let stop_reason = transform::map_stop_reason(Some(finish_reason), tool_calls_emitted);
@@ -937,9 +976,44 @@ pub(crate) fn create_sse_stream(
                         yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n",
                             serde_json::to_string(&stop_event).unwrap_or_default())));
                     }
+                    finalized = true;
                     break;
                 }
             }
+        }
+        // COR-04: EOF without [DONE] must still close the Anthropic message exactly once.
+        if has_sent_message_start && !finalized {
+            if current_block_type.is_some() {
+                let stop_block = json!({"type": "content_block_stop", "index": content_index});
+                yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n",
+                    serde_json::to_string(&stop_block).unwrap_or_default())));
+            }
+            let cached_input = accumulated_cached_tokens.min(accumulated_input_tokens);
+            let non_cached_input = accumulated_input_tokens - cached_input;
+            let scaled_delta = scale_token_usage(non_cached_input, accumulated_output_tokens,
+                upstream_ctx, cc_ctx, "streaming-eof");
+            let scaled_cache = if cached_input > 0 {
+                scale_token_usage(cached_input, 0, upstream_ctx, cc_ctx, "streaming-eof-cache").input
+            } else {
+                0
+            };
+            let stop = saved_stop_reason.clone().unwrap_or_else(|| "end_turn".to_string());
+            let delta_event = json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop, "stop_sequence": serde_json::Value::Null},
+                "usage": {
+                    "input_tokens": scaled_delta.input,
+                    "output_tokens": scaled_delta.output,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": scaled_cache
+                }
+            });
+            yield Ok(Bytes::from(format!("event: message_delta\ndata: {}\n\n",
+                serde_json::to_string(&delta_event).unwrap_or_default())));
+            let stop_event = json!({"type": "message_stop"});
+            yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n",
+                serde_json::to_string(&stop_event).unwrap_or_default())));
+            tracing::warn!("[STREAM] upstream ended without a terminal event — closed the message locally");
         }
         // Issue #76: Record per-upstream-model token + duration metrics once per stream,
         // regardless of how it terminated (graceful [DONE], timeout, shutdown, error).
