@@ -135,6 +135,7 @@ mod tests {
             disable_health_check: false,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 

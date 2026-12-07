@@ -23,6 +23,7 @@ pub mod retry;
 pub mod streaming;
 pub mod token_scaling;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ConnectInfo;
 use axum::{http::HeaderMap, response::Response, Extension, Json};
 use metrics::{counter, gauge, histogram};
@@ -231,10 +232,14 @@ pub async fn proxy_handler(
     Extension(telemetry_ctx): Extension<Option<crate::telemetry::TelemetryContext>>,
     headers: HeaderMap, // Issue #35 F4: Extract client headers for forwarding
     ConnectInfo(client_addr): ConnectInfo<std::net::SocketAddr>,
-    Json(mut req): Json<anthropic::AnthropicRequest>,
+    json_req: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
 ) -> ProxyResult<Response> {
     // S3: Track active connections
     let _conn_guard = ConnectionGuard::new();
+
+    // Invalid JSON, missing fields and oversized bodies become Anthropic-shaped errors
+    // instead of Axum's plain-text 400/413/422.
+    let Json(mut req) = json_req.map_err(crate::error::json_rejection_to_proxy_error)?;
 
     // Phase 4.5: Capture request metrics
     let start = std::time::Instant::now();
@@ -526,6 +531,85 @@ mod validation_tests {
 }
 
 #[cfg(test)]
+mod json_rejection_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    async fn echo(
+        json_req: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
+    ) -> Result<Json<serde_json::Value>, crate::error::ProxyError> {
+        let Json(req) = json_req.map_err(crate::error::json_rejection_to_proxy_error)?;
+        Ok(Json(serde_json::json!({"model": req.model})))
+    }
+
+    fn app(limit: usize) -> Router {
+        Router::new().route("/v1/messages", post(echo)).layer(DefaultBodyLimit::max(limit))
+    }
+
+    async fn post_json(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes =
+            axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("response body");
+        (status, serde_json::from_slice(&bytes).expect("rejection must be Anthropic JSON"))
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_anthropic_400() {
+        let (status, body) = post_json(app(1024), "{not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn missing_required_field_is_anthropic_400() {
+        let (status, body) = post_json(app(1024), r#"{"model":"m"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_anthropic_413() {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}],"max_tokens":10}}"#,
+            "x".repeat(256)
+        );
+        let (status, parsed) = post_json(app(64), &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn valid_body_reaches_handler() {
+        let (status, body) = post_json(
+            app(1024),
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["model"], "m");
+    }
+}
+
+#[cfg(test)]
 mod threshold_tests {
     use super::*;
 
@@ -601,6 +685,7 @@ mod context_window_tests {
             disable_health_check: false,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 

@@ -328,6 +328,7 @@ fn config_has_config_path_field() {
         disable_health_check: false,
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
+        max_request_body_bytes: 32 * 1024 * 1024,
     };
 
     assert_eq!(
@@ -377,6 +378,7 @@ fn config_path_defaults_to_none() {
         disable_health_check: false,
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
+        max_request_body_bytes: 32 * 1024 * 1024,
     };
 
     assert!(
