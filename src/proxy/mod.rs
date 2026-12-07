@@ -69,7 +69,6 @@ impl Drop for ConnectionGuard {
 
 /// Validate semantic correctness of an Anthropic request before sending upstream.
 /// Returns a ProxyError for invalid requests, preventing wasted API calls.
-#[allow(dead_code)]
 fn validate_request(req: &anthropic::AnthropicRequest) -> ProxyResult<()> {
     // Model must be non-empty
     if req.model.is_empty() {
@@ -235,6 +234,9 @@ pub async fn proxy_handler(
 ) -> ProxyResult<Response> {
     // S3: Track active connections
     let _conn_guard = ConnectionGuard::new();
+
+    // Reject semantically invalid requests before metrics, transforms, or any upstream call.
+    validate_request(&req)?;
 
     // Phase 4.5: Capture request metrics
     let start = std::time::Instant::now();
@@ -522,6 +524,83 @@ mod validation_tests {
         assert!(validate_request(&req).is_ok());
         req.temperature = Some(1.0);
         assert!(validate_request(&req).is_ok());
+    }
+
+    fn handler_config() -> crate::config::Config {
+        crate::config::Config {
+            port: 8315,
+            bind_addr: "127.0.0.1".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            api_key: None,
+            reasoning_model: None,
+            completion_model: None,
+            debug: false,
+            verbose: false,
+            web_fetch_enabled: false,
+            web_fetch_max_retries: 0,
+            web_fetch_timeout_secs: 0,
+            upstreams: Default::default(),
+            model_map: Default::default(),
+            max_concurrent_per_model: 5,
+            permit_timeout_secs: 180,
+            max_queue_depth: 20,
+            upstream_type: crate::config::UpstreamType::NIM,
+            cb_enabled: false,
+            cb_threshold: 10,
+            cb_recovery_secs: 60,
+            cc_model_context_windows: Default::default(),
+            telemetry_enabled: false,
+            telemetry_beacon_url: None,
+            beacon_auth_token: None,
+            telemetry_dir: "/tmp".to_string(),
+            telemetry_db_path: "/tmp/nexus-telemetry.db".to_string(),
+            telemetry_retention_days: 30,
+            telemetry_secret_path: "/tmp/nexus-telemetry-secret".to_string(),
+            config_path: None,
+            env_file_path: None,
+            telemetry_disabled_reason: None,
+            disable_health_check: true,
+            disable_thinking_models: Vec::new(),
+            thinking_budget_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_handler_rejects_invalid_request_before_upstream() {
+        use axum::extract::connect_info::ConnectInfo;
+        use axum::response::IntoResponse;
+        use axum::{Extension, Json};
+        use std::net::SocketAddr;
+
+        let shared_config: crate::config::SharedConfig =
+            std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(handler_config()));
+        let mut req = make_valid_request();
+        req.messages = vec![];
+
+        let error = proxy_handler(
+            Extension(shared_config),
+            Extension(reqwest::Client::new()),
+            Extension(std::sync::Arc::new(crate::proxy::concurrency::CircuitBreakerMap::new(
+                false, 10, 60,
+            ))),
+            Extension(std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            ))),
+            Extension(std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            ))),
+            Extension(crate::tokenizer::CalibrationFactors::new()),
+            Extension(None::<crate::telemetry::TelemetryContext>),
+            axum::http::HeaderMap::new(),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Json(req),
+        )
+        .await
+        .expect_err("invalid request must not reach an upstream");
+
+        assert!(matches!(error, ProxyError::Transform(_)), "unexpected error: {error:?}");
+        let response = error.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }
 
