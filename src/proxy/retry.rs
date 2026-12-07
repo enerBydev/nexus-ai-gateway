@@ -111,6 +111,10 @@ fn try_next_fallback(
     let next = fallback_models().get(*fallback_used)?.clone();
     *fallback_used += 1;
     let prev = std::mem::replace(&mut openai_req.model, next.clone());
+    // Effort is target-specific: clear it on unknown fallbacks and restore it only when the
+    // new target has an exact capability entry.
+    openai_req.reasoning_effort =
+        crate::reasoning::activation::max_supported_effort(&next).map(str::to_string);
     tracing::warn!(
         "🔀 [fallback] model '{}' failed — falling back to '{}' (fallback {}/{})",
         prev,
@@ -1112,6 +1116,7 @@ mod fallback_tests {
             tools: None,
             tool_choice: None,
             chat_template_kwargs: None,
+            reasoning_effort: None,
             thinking: None,
             response_format: None,
         }
@@ -1157,6 +1162,23 @@ mod fallback_tests {
             let mut used = 0usize;
             assert_eq!(try_next_fallback(&mut r, &mut used), None);
             assert_eq!(r.model, "primary");
+        });
+    }
+
+    #[test]
+    fn fallback_recomputes_target_effort() {
+        with_fallbacks(Some("other,nvidia/nemotron-3-ultra-550b-a55b"), || {
+            let mut r = req("primary");
+            r.reasoning_effort = Some("high".to_string());
+            let mut used = 0usize;
+
+            assert_eq!(try_next_fallback(&mut r, &mut used).as_deref(), Some("other"));
+            assert_eq!(r.reasoning_effort, None, "unknown fallback must clear effort");
+            assert_eq!(
+                try_next_fallback(&mut r, &mut used).as_deref(),
+                Some("nvidia/nemotron-3-ultra-550b-a55b")
+            );
+            assert_eq!(r.reasoning_effort.as_deref(), Some("high"));
         });
     }
 }

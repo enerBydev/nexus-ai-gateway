@@ -138,6 +138,7 @@ pub(crate) async fn handle_streaming(
     )
     .await?;
 
+    let effective_effort = mutable_req.reasoning_effort.clone();
     let stream = response.bytes_stream();
     let original_model_owned = original_model.to_string();
     let sse_stream = create_sse_stream(
@@ -167,6 +168,11 @@ pub(crate) async fn handle_streaming(
     // original Claude alias in the response body (model identity preservation is unchanged).
     if let Ok(val) = HeaderValue::from_str(&nim_model_name) {
         headers.insert("x-nexus-upstream-model", val);
+    }
+    if let Some(effort) = effective_effort {
+        if let Ok(val) = HeaderValue::from_str(&effort) {
+            headers.insert("x-nexus-effort-effective", val);
+        }
     }
     // Issue #76: per-upstream-model request metric.
     crate::telemetry::metrics::record_upstream_request(&nim_model_name, upstream_name, true);
