@@ -473,22 +473,16 @@ impl Config {
             if let Some(model_id_raw) = key.strip_prefix("MODEL_MAP_") {
                 let model_id = model_id_raw.replace('_', "-").to_lowercase();
                 if let Some((upstream, rest)) = value.split_once(':') {
-                    let (target, mechanism) = if let Some((t, m)) = rest.split_once(':') {
-                        let mech = match m.trim().parse::<ThinkingMechanism>() {
-                            Ok(tm) => Some(tm),
-                            Err(e) => {
-                                eprintln!(
-                                    " [WARN] MODEL_MAP_{}: invalid mechanism '{}': {}",
-                                    model_id_raw,
-                                    m.trim(),
-                                    e
-                                );
-                                Option::None
+                    // Only strip the last segment when it is a known mechanism: model ids may
+                    // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
+                    let (target, mechanism) = match rest.rsplit_once(':') {
+                        Some((t, m)) if !t.is_empty() => {
+                            match m.trim().parse::<ThinkingMechanism>() {
+                                Ok(tm) => (t.to_string(), Some(tm)),
+                                Err(_) => (rest.to_string(), Option::None),
                             }
-                        };
-                        (t.to_string(), mech)
-                    } else {
-                        (rest.to_string(), Option::None)
+                        }
+                        _ => (rest.to_string(), Option::None),
                     };
                     model_map.insert(
                         model_id.clone(),
@@ -1023,6 +1017,32 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         assert_eq!(config.get_upstream_type("bigmodel"), UpstreamType::Anthropic);
         // reload() delegates to from_map(), so it should work automatically
+    }
+
+    #[test]
+    fn test_model_map_preserves_colon_in_target_model() {
+        let mut map = make_test_map();
+        map.insert(
+            "MODEL_MAP_CLAUDE_OPUS_4_6".to_string(),
+            "default:vendor/model:free".to_string(),
+        );
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-opus-4-6").expect("route");
+        assert_eq!(route.target_model, "vendor/model:free");
+        assert_eq!(route.thinking_mechanism, None);
+    }
+
+    #[test]
+    fn test_model_map_known_mechanism_suffix_is_parsed() {
+        let mut map = make_test_map();
+        map.insert(
+            "MODEL_MAP_CLAUDE_OPUS_4_6".to_string(),
+            "default:vendor/model:anthropic_api".to_string(),
+        );
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-opus-4-6").expect("route");
+        assert_eq!(route.target_model, "vendor/model");
+        assert_eq!(route.thinking_mechanism, Some(ThinkingMechanism::AnthropicApi));
     }
 
     #[test]
