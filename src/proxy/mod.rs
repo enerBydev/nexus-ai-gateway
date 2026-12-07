@@ -23,6 +23,7 @@ pub mod retry;
 pub mod streaming;
 pub mod token_scaling;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ConnectInfo;
 use axum::{http::HeaderMap, response::Response, Extension, Json};
 use metrics::{counter, gauge, histogram};
@@ -69,7 +70,6 @@ impl Drop for ConnectionGuard {
 
 /// Validate semantic correctness of an Anthropic request before sending upstream.
 /// Returns a ProxyError for invalid requests, preventing wasted API calls.
-#[allow(dead_code)]
 fn validate_request(req: &anthropic::AnthropicRequest) -> ProxyResult<()> {
     // Model must be non-empty
     if req.model.is_empty() {
@@ -109,6 +109,43 @@ fn validate_request(req: &anthropic::AnthropicRequest) -> ProxyResult<()> {
     }
 
     Ok(())
+}
+
+/// Full request dumps are opt-in: verbose logs alone must not expose prompts or metadata.
+fn dump_enabled(raw: Option<&str>) -> bool {
+    raw.map(|value| value == "1" || value.eq_ignore_ascii_case("true")).unwrap_or(false)
+}
+
+/// Remove identifiers that must never reach logs, even in an explicit dump.
+fn redact_request_for_log(req: &mut anthropic::AnthropicRequest) {
+    if let Some(metadata) = req.metadata.as_mut().and_then(|value| value.as_object_mut()) {
+        for key in ["device_id", "user_id"] {
+            if metadata.contains_key(key) {
+                metadata
+                    .insert(key.to_string(), serde_json::Value::String("<redacted>".to_string()));
+            }
+        }
+    }
+}
+
+/// Content-free description of a request for normal verbose logs.
+fn request_log_summary(req: &anthropic::AnthropicRequest) -> String {
+    let tools = req.tools.as_ref().map_or(0, Vec::len);
+    let provider_tools = req.tools.as_ref().map_or(0, |tools| {
+        tools
+            .iter()
+            .filter(|tool| tool.tool_type.as_deref().is_some_and(|kind| kind != "function"))
+            .count()
+    });
+    format!(
+        "model={} messages={} tools={} provider_tools={} stream={} max_tokens={}",
+        req.model,
+        req.messages.len(),
+        tools,
+        provider_tools,
+        req.stream.unwrap_or(false),
+        req.max_tokens
+    )
 }
 
 /// Returns the context overflow threshold percentage (default: 90%).
@@ -231,10 +268,17 @@ pub async fn proxy_handler(
     Extension(telemetry_ctx): Extension<Option<crate::telemetry::TelemetryContext>>,
     headers: HeaderMap, // Issue #35 F4: Extract client headers for forwarding
     ConnectInfo(client_addr): ConnectInfo<std::net::SocketAddr>,
-    Json(mut req): Json<anthropic::AnthropicRequest>,
+    json_req: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
 ) -> ProxyResult<Response> {
     // S3: Track active connections
     let _conn_guard = ConnectionGuard::new();
+
+    // Invalid JSON, missing fields and oversized bodies become Anthropic-shaped errors
+    // instead of Axum's plain-text 400/413/422.
+    let Json(mut req) = json_req.map_err(crate::error::json_rejection_to_proxy_error)?;
+
+    // Reject semantically invalid requests before metrics, transforms, or any upstream call.
+    validate_request(&req)?;
 
     // Phase 4.5: Capture request metrics
     let start = std::time::Instant::now();
@@ -287,17 +331,31 @@ pub async fn proxy_handler(
             serde_json::to_string(thinking).unwrap_or_default()
         );
     }
-    // Also log if budget_tokens is present anywhere in extra
+    if let Some(effort) = req
+        .extra
+        .get("output_config")
+        .and_then(|value| value.get("effort"))
+        .and_then(|v| v.as_str())
+    {
+        tracing::info!("🎚️ CC requested effort: {}", effort);
+    }
+    // Log field names only: `extra` can carry client metadata and prompt-adjacent values.
     tracing::debug!(
-        "📦 CC extra fields: {}",
-        serde_json::to_string(&req.extra).unwrap_or_default()
+        "📦 CC extra field names: {:?}",
+        req.extra.as_object().map(|object| object.keys().collect::<Vec<_>>()).unwrap_or_default()
     );
 
     if config.verbose {
-        tracing::trace!(
-            "Incoming Anthropic request: {}",
-            serde_json::to_string_pretty(&req).unwrap_or_default()
-        );
+        if dump_enabled(std::env::var("NEXUS_DUMP_REQUESTS").ok().as_deref()) {
+            let mut safe = req.clone();
+            redact_request_for_log(&mut safe);
+            tracing::trace!(
+                "Incoming Anthropic request (explicit dump; prompts included): {}",
+                serde_json::to_string_pretty(&safe).unwrap_or_default()
+            );
+        } else {
+            tracing::debug!("Incoming request summary: {}", request_log_summary(&req));
+        }
     }
 
     // Issue #88 P6 / #93: rescue Edit failures caused by CC Unicode normalization
@@ -523,6 +581,221 @@ mod validation_tests {
         req.temperature = Some(1.0);
         assert!(validate_request(&req).is_ok());
     }
+
+    fn handler_config() -> crate::config::Config {
+        crate::config::Config {
+            port: 8315,
+            bind_addr: "127.0.0.1".to_string(),
+            base_url: "http://127.0.0.1:9".to_string(),
+            api_key: None,
+            reasoning_model: None,
+            completion_model: None,
+            debug: false,
+            verbose: false,
+            web_fetch_enabled: false,
+            web_fetch_max_retries: 0,
+            web_fetch_timeout_secs: 0,
+            upstreams: Default::default(),
+            model_map: Default::default(),
+            max_concurrent_per_model: 5,
+            permit_timeout_secs: 180,
+            max_queue_depth: 20,
+            upstream_type: crate::config::UpstreamType::NIM,
+            cb_enabled: false,
+            cb_threshold: 10,
+            cb_recovery_secs: 60,
+            cc_model_context_windows: Default::default(),
+            telemetry_enabled: false,
+            telemetry_beacon_url: None,
+            beacon_auth_token: None,
+            telemetry_dir: "/tmp".to_string(),
+            telemetry_db_path: "/tmp/nexus-telemetry.db".to_string(),
+            telemetry_retention_days: 30,
+            telemetry_secret_path: "/tmp/nexus-telemetry-secret".to_string(),
+            config_path: None,
+            env_file_path: None,
+            telemetry_disabled_reason: None,
+            disable_health_check: true,
+            disable_thinking_models: Vec::new(),
+            thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_handler_rejects_invalid_request_before_upstream() {
+        use axum::extract::connect_info::ConnectInfo;
+        use axum::response::IntoResponse;
+        use axum::{Extension, Json};
+        use std::net::SocketAddr;
+
+        let shared_config: crate::config::SharedConfig =
+            std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(handler_config()));
+        let mut req = make_valid_request();
+        req.messages = vec![];
+
+        let error = proxy_handler(
+            Extension(shared_config),
+            Extension(reqwest::Client::new()),
+            Extension(std::sync::Arc::new(crate::proxy::concurrency::CircuitBreakerMap::new(
+                false, 10, 60,
+            ))),
+            Extension(std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            ))),
+            Extension(std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            ))),
+            Extension(crate::tokenizer::CalibrationFactors::new()),
+            Extension(None::<crate::telemetry::TelemetryContext>),
+            axum::http::HeaderMap::new(),
+            ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))),
+            Ok(Json(req)),
+        )
+        .await
+        .expect_err("invalid request must not reach an upstream");
+
+        assert!(matches!(error, ProxyError::Transform(_)), "unexpected error: {error:?}");
+        let response = error.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+}
+
+#[cfg(test)]
+mod json_rejection_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::DefaultBodyLimit;
+    use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
+    use axum::routing::post;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    async fn echo(
+        json_req: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
+    ) -> Result<Json<serde_json::Value>, crate::error::ProxyError> {
+        let Json(req) = json_req.map_err(crate::error::json_rejection_to_proxy_error)?;
+        Ok(Json(serde_json::json!({"model": req.model})))
+    }
+
+    fn app(limit: usize) -> Router {
+        Router::new().route("/v1/messages", post(echo)).layer(DefaultBodyLimit::max(limit))
+    }
+
+    async fn post_json(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes =
+            axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("response body");
+        (status, serde_json::from_slice(&bytes).expect("rejection must be Anthropic JSON"))
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_anthropic_400() {
+        let (status, body) = post_json(app(1024), "{not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn missing_required_field_is_anthropic_400() {
+        let (status, body) = post_json(app(1024), r#"{"model":"m"}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_anthropic_413() {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}],"max_tokens":10}}"#,
+            "x".repeat(256)
+        );
+        let (status, parsed) = post_json(app(64), &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn valid_body_reaches_handler() {
+        let (status, body) = post_json(
+            app(1024),
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["model"], "m");
+    }
+}
+
+#[cfg(test)]
+mod log_redaction_tests {
+    use super::*;
+
+    fn request() -> anthropic::AnthropicRequest {
+        anthropic::AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![anthropic::Message {
+                role: "user".to_string(),
+                content: anthropic::MessageContent::Text("TOP_SECRET_PROMPT".to_string()),
+                extra: serde_json::Value::Null,
+            }],
+            max_tokens: 64,
+            system: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: Some(true),
+            tools: None,
+            metadata: Some(serde_json::json!({
+                "device_id": "device-123",
+                "user_id": "user-123",
+                "trace": "keep"
+            })),
+            extra: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn dumps_are_opt_in() {
+        for raw in [None, Some("0"), Some("false"), Some("no")] {
+            assert!(!dump_enabled(raw), "{raw:?}");
+        }
+        for raw in [Some("1"), Some("true"), Some("TRUE")] {
+            assert!(dump_enabled(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn metadata_identifiers_are_redacted() {
+        let mut req = request();
+        redact_request_for_log(&mut req);
+        let metadata = req.metadata.expect("metadata");
+        assert_eq!(metadata["device_id"], "<redacted>");
+        assert_eq!(metadata["user_id"], "<redacted>");
+        assert_eq!(metadata["trace"], "keep");
+    }
+
+    #[test]
+    fn summary_contains_no_prompt_text() {
+        let summary = request_log_summary(&request());
+        assert!(!summary.contains("TOP_SECRET_PROMPT"));
+        assert!(summary.contains("messages=1"));
+        assert!(summary.contains("stream=true"));
+    }
 }
 
 #[cfg(test)]
@@ -601,6 +874,7 @@ mod context_window_tests {
             disable_health_check: false,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 

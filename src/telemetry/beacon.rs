@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::telemetry::store::DailyStatsEntry;
 
 /// Beacon configuration — derived from environment variables.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BeaconConfig {
     /// HTTPS endpoint URL for the beacon.
     pub url: String,
@@ -20,6 +20,17 @@ pub struct BeaconConfig {
     /// NEXUS version string.
     pub version: String,
     pub auth_token: String,
+}
+
+impl std::fmt::Debug for BeaconConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeaconConfig")
+            .field("url", &self.url)
+            .field("instance_id", &self.instance_id)
+            .field("version", &self.version)
+            .field("auth_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Beacon payload — only aggregated stats, zero PII.
@@ -144,6 +155,20 @@ mod tests {
             avg_message_count: 12.3,
             tool_use_ratio: 0.78,
         }
+    }
+
+    #[test]
+    fn beacon_config_debug_redacts_auth_token() {
+        let config = BeaconConfig {
+            url: "https://example.com/beacon".to_string(),
+            instance_id: "instance".to_string(),
+            version: "0.28.2".to_string(),
+            auth_token: "super-secret-token".to_string(),
+        };
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(rendered.contains("https://example.com/beacon"));
     }
 
     #[test]

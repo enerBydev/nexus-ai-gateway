@@ -122,6 +122,7 @@ pub struct Tool {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default)]
     pub input_schema: Value,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub tool_type: Option<String>,
@@ -279,4 +280,36 @@ pub struct ErrorData {
     #[serde(rename = "type")]
     pub error_type: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_tool_deserializes_without_input_schema() {
+        let tool: Tool = serde_json::from_value(json!({
+            "name": "web_search",
+            "type": "web_search_20250305"
+        }))
+        .expect("provider tools do not require input_schema");
+
+        assert_eq!(tool.name, "web_search");
+        assert_eq!(tool.tool_type.as_deref(), Some("web_search_20250305"));
+        assert!(tool.input_schema.is_null());
+    }
+
+    #[test]
+    fn function_tool_deserializes_null_input_schema() {
+        let tool: Tool = serde_json::from_value(json!({
+            "name": "WebSearch",
+            "input_schema": null
+        }))
+        .expect("null input_schema is accepted for the compatibility fallback");
+
+        assert_eq!(tool.name, "WebSearch");
+        assert_eq!(tool.tool_type, None);
+        assert!(tool.input_schema.is_null());
+    }
 }

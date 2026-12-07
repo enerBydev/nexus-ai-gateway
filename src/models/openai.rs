@@ -26,6 +26,10 @@ pub struct OpenAIRequest {
     /// NIM/vLLM chat template kwargs for model-specific features (e.g. GLM5 thinking)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
+    /// OpenAI Chat Completions reasoning level, emitted only for targets with an exact
+    /// capability entry. Never forwarded from the Claude level blindly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     /// Issue #57: Anthropic-API thinking injection for Anthropic-shaped upstreams.
     /// `thinking: {type: "enabled", budget_tokens: N}` — top-level sibling of max_tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +101,9 @@ pub enum ToolFormat {
 pub struct ToolSpec {
     pub name: String,
     pub description: Option<String>,
-    pub schema: serde_json::Value,
+    /// Function-tool parameters. `None` is an Anthropic provider/server tool, which has no
+    /// `input_schema`; it cannot be represented as an OpenAI function tool.
+    pub schema: Option<serde_json::Value>,
     pub anthropic_type: Option<String>, // e.g. "text_editor_20250424" — only for Anthropic format
     pub tool_format: ToolFormat,
 }
@@ -107,7 +113,7 @@ impl serde::Serialize for ToolSpec {
     where
         S: serde::Serializer,
     {
-        use serde::ser::SerializeMap;
+        use serde::ser::{Error as _, SerializeMap};
 
         match self.tool_format {
             ToolFormat::OpenAI => {
@@ -124,7 +130,10 @@ impl serde::Serialize for ToolSpec {
                         serde_json::Value::String(description.clone()),
                     );
                 }
-                function_map.insert("parameters".to_string(), self.schema.clone());
+                let schema = self.schema.as_ref().ok_or_else(|| {
+                    S::Error::custom("OpenAI function tools require input parameters")
+                })?;
+                function_map.insert("parameters".to_string(), schema.clone());
 
                 map.serialize_key("function")?;
                 map.serialize_value(&function_map)?;
@@ -138,8 +147,10 @@ impl serde::Serialize for ToolSpec {
                     map.serialize_key("description")?;
                     map.serialize_value(description)?;
                 }
-                map.serialize_key("input_schema")?;
-                map.serialize_value(&self.schema)?;
+                if let Some(ref schema) = self.schema {
+                    map.serialize_key("input_schema")?;
+                    map.serialize_value(schema)?;
+                }
                 if let Some(ref tool_type) = self.anthropic_type {
                     map.serialize_key("type")?;
                     map.serialize_value(tool_type)?;
@@ -238,7 +249,7 @@ impl<'de> serde::Deserialize<'de> for ToolSpec {
                                 Ok(ToolSpec {
                                     name,
                                     description,
-                                    schema: parameters,
+                                    schema: Some(parameters),
                                     anthropic_type: None,
                                     tool_format: ToolFormat::OpenAI,
                                 })
@@ -254,8 +265,7 @@ impl<'de> serde::Deserialize<'de> for ToolSpec {
                     ToolFormat::Anthropic => Ok(ToolSpec {
                         name: name.unwrap_or_default(),
                         description,
-                        schema: input_schema
-                            .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
+                        schema: input_schema,
                         anthropic_type: tool_type.filter(|t| t != "function"),
                         tool_format: ToolFormat::Anthropic,
                     }),

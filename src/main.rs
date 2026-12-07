@@ -409,8 +409,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         }
     };
 
+    let max_request_body_bytes = config.load().max_request_body_bytes;
     let app = Router::new()
-        .route("/v1/messages", post(proxy::proxy_handler))
+        .route(
+            "/v1/messages",
+            post(proxy::proxy_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes)),
+        )
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
         .route("/health", axum::routing::get(health_handler))
         .route("/metrics", axum::routing::get(metrics_handler))

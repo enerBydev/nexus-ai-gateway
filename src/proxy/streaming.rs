@@ -138,6 +138,7 @@ pub(crate) async fn handle_streaming(
     )
     .await?;
 
+    let effective_effort = mutable_req.reasoning_effort.clone();
     let stream = response.bytes_stream();
     let original_model_owned = original_model.to_string();
     let sse_stream = create_sse_stream(
@@ -167,6 +168,11 @@ pub(crate) async fn handle_streaming(
     // original Claude alias in the response body (model identity preservation is unchanged).
     if let Ok(val) = HeaderValue::from_str(&nim_model_name) {
         headers.insert("x-nexus-upstream-model", val);
+    }
+    if let Some(effort) = effective_effort {
+        if let Ok(val) = HeaderValue::from_str(&effort) {
+            headers.insert("x-nexus-effort-effective", val);
+        }
     }
     // Issue #76: per-upstream-model request metric.
     crate::telemetry::metrics::record_upstream_request(&nim_model_name, upstream_name, true);
@@ -761,7 +767,10 @@ pub(crate) fn create_sse_stream(
                                                     if let Some(name) = &function.name {
                                                         _tool_call_name = Some(name.clone());
 
-                                                        if web_fetch::is_web_fetch_tool(name) {
+                                                        if web_fetch::should_intercept(
+                                                            config.web_fetch_enabled,
+                                                            name,
+                                                        ) {
                                                             // B3 (Gap B): only set up the interception ONCE per turn.
                                                             // kimi can emit a duplicate web_fetch tool_call; without
                                                             // this guard the second one clears fetch_args_buffer and

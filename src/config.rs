@@ -155,6 +155,9 @@ pub struct Config {
     /// Issue #57: default budget_tokens for the AnthropicApi thinking mechanism.
     /// Used when the client does not send its own `thinking.budget_tokens`.
     pub thinking_budget_tokens: Option<u32>,
+    /// Maximum accepted request body. Large contexts exceed Axum's 2 MiB default.
+    /// Configurable via `MAX_REQUEST_BODY_BYTES` (default 32 MiB).
+    pub max_request_body_bytes: usize,
 }
 
 impl Config {
@@ -180,7 +183,7 @@ impl Config {
     /// Load environment variables into a HashMap from process env and .env files
     /// Values from later files override earlier ones
     fn load_env_to_map(custom_path: Option<PathBuf>) -> Result<HashMap<String, String>> {
-        let mut map: HashMap<String, String> = env::vars().collect();
+        let mut map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
 
         for path in Self::env_file_paths(custom_path) {
             if path.exists() {
@@ -198,6 +201,12 @@ impl Config {
     /// Helper to get a value from the env map
     fn get_from_map(map: &HashMap<String, String>, key: &str) -> Option<String> {
         map.get(key).cloned()
+    }
+
+    /// Convert one OS environment entry for the config map.
+    /// Non-UTF-8 keys/values are replaced lossily instead of aborting configuration.
+    fn lossy_env_entry((key, value): (std::ffi::OsString, std::ffi::OsString)) -> (String, String) {
+        (key.to_string_lossy().into_owned(), value.to_string_lossy().into_owned())
     }
 
     /// Resolve a secret using the `*_FILE` convention (Issue #115).
@@ -470,22 +479,16 @@ impl Config {
             if let Some(model_id_raw) = key.strip_prefix("MODEL_MAP_") {
                 let model_id = model_id_raw.replace('_', "-").to_lowercase();
                 if let Some((upstream, rest)) = value.split_once(':') {
-                    let (target, mechanism) = if let Some((t, m)) = rest.split_once(':') {
-                        let mech = match m.trim().parse::<ThinkingMechanism>() {
-                            Ok(tm) => Some(tm),
-                            Err(e) => {
-                                eprintln!(
-                                    " [WARN] MODEL_MAP_{}: invalid mechanism '{}': {}",
-                                    model_id_raw,
-                                    m.trim(),
-                                    e
-                                );
-                                Option::None
+                    // Only strip the last segment when it is a known mechanism: model ids may
+                    // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
+                    let (target, mechanism) = match rest.rsplit_once(':') {
+                        Some((t, m)) if !t.is_empty() => {
+                            match m.trim().parse::<ThinkingMechanism>() {
+                                Ok(tm) => (t.to_string(), Some(tm)),
+                                Err(_) => (rest.to_string(), Option::None),
                             }
-                        };
-                        (t.to_string(), mech)
-                    } else {
-                        (rest.to_string(), Option::None)
+                        }
+                        _ => (rest.to_string(), Option::None),
                     };
                     model_map.insert(
                         model_id.clone(),
@@ -562,6 +565,12 @@ impl Config {
         let thinking_budget_tokens = Self::get_from_map(data, "THINKING_BUDGET_TOKENS")
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| v > 0);
+
+        // Large-context requests exceed Axum's 2 MiB default body limit.
+        let max_request_body_bytes = Self::get_from_map(data, "MAX_REQUEST_BODY_BYTES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 1024)
+            .unwrap_or(32 * 1024 * 1024);
 
         // Dynamic context window mapping (Issue #28)
         let cc_model_context_windows = Self::get_from_map(data, "CC_MODEL_CONTEXT_WINDOWS")
@@ -691,6 +700,7 @@ impl Config {
             disable_health_check,
             disable_thinking_models,
             thinking_budget_tokens,
+            max_request_body_bytes,
         })
     }
 
@@ -732,7 +742,7 @@ impl Config {
     ///
     /// Precedence (BY DESIGN): shell environment wins over .env file values.
     /// `load_dotenv()` uses dotenvy which does NOT override existing env vars,
-    /// so after loading, `env::vars()` contains both shell and .env values with
+    /// so after loading, the process environment contains both shell and .env values with
     /// shell taking precedence. This differs from `reload()` where .env wins
     /// (see `load_env_to_map` which overlays .env on top of process env).
     pub fn from_env_with_path(custom_path: Option<PathBuf>) -> Result<Self> {
@@ -745,7 +755,7 @@ impl Config {
         }
 
         // Step 2: Collect process env into map (now includes .env, with shell precedence)
-        let map: HashMap<String, String> = env::vars().collect();
+        let map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
 
         // Step 3: Parse config from the unified map (single source of truth)
         let mut config = Self::from_map(&map)?;
@@ -930,6 +940,22 @@ mod tests {
         map
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lossy_env_entry_handles_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let key = OsString::from_vec(b"BAD_\xff".to_vec());
+        let value = OsString::from_vec(b"value_\xfe".to_vec());
+        let (key, value) = Config::lossy_env_entry((key, value));
+
+        assert!(key.starts_with("BAD_"), "{key}");
+        assert!(value.starts_with("value_"), "{value}");
+        assert!(key.contains('\u{fffd}'), "{key}");
+        assert!(value.contains('\u{fffd}'), "{value}");
+    }
+
     #[test]
     fn test_get_upstream_type_per_upstream() {
         let mut map = make_test_map();
@@ -1013,6 +1039,32 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         assert_eq!(config.get_upstream_type("bigmodel"), UpstreamType::Anthropic);
         // reload() delegates to from_map(), so it should work automatically
+    }
+
+    #[test]
+    fn test_model_map_preserves_colon_in_target_model() {
+        let mut map = make_test_map();
+        map.insert(
+            "MODEL_MAP_CLAUDE_OPUS_4_6".to_string(),
+            "default:vendor/model:free".to_string(),
+        );
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-opus-4-6").expect("route");
+        assert_eq!(route.target_model, "vendor/model:free");
+        assert_eq!(route.thinking_mechanism, None);
+    }
+
+    #[test]
+    fn test_model_map_known_mechanism_suffix_is_parsed() {
+        let mut map = make_test_map();
+        map.insert(
+            "MODEL_MAP_CLAUDE_OPUS_4_6".to_string(),
+            "default:vendor/model:anthropic_api".to_string(),
+        );
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-opus-4-6").expect("route");
+        assert_eq!(route.target_model, "vendor/model");
+        assert_eq!(route.thinking_mechanism, Some(ThinkingMechanism::AnthropicApi));
     }
 
     #[test]

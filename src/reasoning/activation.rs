@@ -16,6 +16,36 @@
 
 use crate::config::{Config, ThinkingMechanism, UpstreamType};
 
+/// Global reasoning policy: use the highest effort representable by the target, never the
+/// Claude level blindly. The supported-level registry is deliberately exact and small.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortPolicy {
+    MaxSupported,
+}
+
+impl EffortPolicy {
+    fn select(self, supported: &'static [&'static str]) -> Option<&'static str> {
+        match self {
+            EffortPolicy::MaxSupported => supported.last().copied(),
+        }
+    }
+}
+
+/// Catalogued effort levels, ordered from least to most capable. Unknown targets return an
+/// empty list and therefore receive no effort field. NIM acceptance remains covered by wire
+/// tests; a live provider probe is still required before expanding this registry.
+fn supported_effort_levels(target_model: &str) -> &'static [&'static str] {
+    match target_model {
+        "nvidia/nemotron-3-ultra-550b-a55b" => &["none", "medium", "high"],
+        _ => &[],
+    }
+}
+
+/// Maximum effort to expose for this target under `EffortPolicy::MaxSupported`.
+pub(crate) fn max_supported_effort(target_model: &str) -> Option<&'static str> {
+    EffortPolicy::MaxSupported.select(supported_effort_levels(target_model))
+}
+
 /// Resolved reasoning activation for one request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Activation {
@@ -25,6 +55,8 @@ pub struct Activation {
     pub chat_template_kwargs: Option<serde_json::Value>,
     /// Anthropic-API `thinking` payload (AnthropicApi mechanism only), or `None`.
     pub thinking: Option<serde_json::Value>,
+    /// OpenAI Chat Completions effort, selected by `EffortPolicy::MaxSupported`.
+    pub reasoning_effort: Option<String>,
 }
 
 /// Default budget_tokens when no config or client value is available.
@@ -64,7 +96,13 @@ pub fn activate(
         None
     };
 
-    Activation { has_thinking, chat_template_kwargs, thinking }
+    let reasoning_effort = if mechanism == ThinkingMechanism::ChatTemplate {
+        max_supported_effort(target_model).map(str::to_string)
+    } else {
+        None
+    };
+
+    Activation { has_thinking, chat_template_kwargs, thinking, reasoning_effort }
 }
 
 /// Build the `thinking: {type: "enabled", budget_tokens: N}` payload.
@@ -135,6 +173,7 @@ mod tests {
             disable_health_check: false,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 

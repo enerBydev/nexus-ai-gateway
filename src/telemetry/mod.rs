@@ -36,8 +36,14 @@ use std::path::Path;
 /// - Saved to disk with 0600 permissions (owner read/write only)
 /// - Zeroed on Drop (best-effort memory wipe)
 /// - Never logged, never included in beacon payload
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TelemetrySecret(Vec<u8>);
+
+impl std::fmt::Debug for TelemetrySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelemetrySecret(<redacted>)")
+    }
+}
 
 impl TelemetrySecret {
     /// Load secret from file, or generate a new one if it doesn't exist.
@@ -246,6 +252,14 @@ mod tests {
 
     fn make_test_secret() -> TelemetrySecret {
         TelemetrySecret(vec![42u8; 32])
+    }
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let secret = TelemetrySecret(vec![0xAB; 32]);
+        let rendered = format!("{secret:?}");
+        assert_eq!(rendered, "TelemetrySecret(<redacted>)");
+        assert!(!rendered.contains("171"));
     }
 
     #[test]

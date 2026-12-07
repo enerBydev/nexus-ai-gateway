@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::config::{Config, ModelRoute};
-    use crate::models::anthropic::{AnthropicRequest, ContentBlock, Message, MessageContent};
+    use crate::models::anthropic::{AnthropicRequest, ContentBlock, Message, MessageContent, Tool};
     use crate::reasoning::transducer::normalize_full;
     use crate::transform::anthropic_to_openai;
     use serde_json::json;
@@ -44,6 +44,7 @@ mod tests {
             disable_health_check: false,
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
         }
     }
 
@@ -68,6 +69,203 @@ mod tests {
             },
         );
         config
+    }
+
+    fn request_with_tools(tools: Vec<Tool>) -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![],
+            max_tokens: 4096,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: Some(tools),
+            system: None,
+            metadata: None,
+            extra: json!({}),
+        }
+    }
+
+    fn web_search_provider_tool() -> Tool {
+        Tool {
+            name: "web_search".to_string(),
+            description: None,
+            input_schema: json!(null),
+            tool_type: Some("web_search_20250305".to_string()),
+        }
+    }
+
+    #[test]
+    fn anthropic_provider_tool_omits_input_schema() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::Anthropic;
+        let result = anthropic_to_openai(
+            request_with_tools(vec![web_search_provider_tool()]),
+            &config,
+            "default",
+        )
+        .expect("native Anthropic provider tool should pass through");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        let tool = &body["tools"][0];
+
+        assert_eq!(tool["type"], "web_search_20250305");
+        assert_eq!(tool["name"], "web_search");
+        assert!(tool.get("input_schema").is_none());
+        assert!(tool.get("function").is_none());
+    }
+
+    #[test]
+    fn openai_provider_tool_fails_closed_before_upstream() {
+        let error = anthropic_to_openai(
+            request_with_tools(vec![web_search_provider_tool()]),
+            &test_config(),
+            "default",
+        )
+        .expect_err("OpenAI cannot represent an Anthropic provider tool");
+
+        match error {
+            crate::error::ProxyError::Transform(message) => {
+                assert!(message.contains("web_search_20250305"));
+                assert!(message.contains("not supported"));
+            }
+            other => panic!("expected Transform error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn function_tool_with_null_schema_uses_fallback() {
+        let result = anthropic_to_openai(
+            request_with_tools(vec![Tool {
+                name: "WebSearch".to_string(),
+                description: None,
+                input_schema: json!(null),
+                tool_type: None,
+            }]),
+            &test_config(),
+            "default",
+        )
+        .expect("function tools retain the compatibility fallback");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        let tool = &body["tools"][0];
+
+        assert_eq!(tool["type"], "function");
+        assert_eq!(tool["function"]["name"], "WebSearch");
+        assert_eq!(tool["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn nemotron_uses_max_supported_effort_not_claude_level() {
+        for requested in ["medium", "high", "max"] {
+            let mut config = test_config();
+            config.model_map.insert(
+                "claude-sonnet-4-6".to_string(),
+                ModelRoute {
+                    upstream_name: "default".to_string(),
+                    target_model: "nvidia/nemotron-3-ultra-550b-a55b".to_string(),
+                    thinking_mechanism: None,
+                },
+            );
+            let req = AnthropicRequest {
+                model: "claude-sonnet-4-6".to_string(),
+                messages: vec![],
+                max_tokens: 4096,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                stop_sequences: None,
+                stream: None,
+                tools: None,
+                system: None,
+                metadata: None,
+                extra: json!({"output_config": {"effort": requested}}),
+            };
+
+            let result = anthropic_to_openai(req, &config, "default")
+                .expect("Nemotron transform should succeed");
+            let body = serde_json::to_value(result.request).expect("serialize request");
+            assert_eq!(body["reasoning_effort"], "high", "requested={requested}");
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        }
+    }
+
+    #[test]
+    fn unknown_effort_capability_does_not_forward_claude_level() {
+        let req = AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![],
+            max_tokens: 4096,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: None,
+            extra: json!({"output_config": {"effort": "max"}}),
+        };
+        let result =
+            anthropic_to_openai(req, &test_config(), "default").expect("transform should succeed");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    fn minimal_request(model: &str) -> AnthropicRequest {
+        AnthropicRequest {
+            model: model.to_string(),
+            messages: vec![Message {
+                role: "user".to_string(),
+                content: MessageContent::Text("hello".to_string()),
+                extra: json!({}),
+            }],
+            max_tokens: 64,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: None,
+            extra: json!({}),
+        }
+    }
+
+    #[test]
+    fn tier3_uses_completion_model_when_thinking_disabled() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::OpenAI;
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-sonnet-4-6"), &config, "default")
+            .expect("transform");
+        assert_eq!(result.request.model, "completion-x");
+    }
+
+    #[test]
+    fn tier3_uses_reasoning_model_when_thinking_enabled() {
+        let mut config = test_config();
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-sonnet-4-6"), &config, "default")
+            .expect("transform");
+        assert_eq!(result.request.model, "reasoning-x");
+    }
+
+    #[test]
+    fn explicit_route_wins_over_default_models() {
+        let mut config = test_config_with_model_map();
+        config.completion_model = Some("completion-x".to_string());
+        config.reasoning_model = Some("reasoning-x".to_string());
+
+        let result = anthropic_to_openai(minimal_request("claude-opus-4-6"), &config, "bigmodel")
+            .expect("transform");
+        assert_eq!(result.request.model, "z-ai/glm5");
+        assert_eq!(result.upstream_name, "bigmodel");
     }
 
     #[test]
