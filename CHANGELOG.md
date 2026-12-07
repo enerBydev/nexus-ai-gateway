@@ -20,6 +20,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.3] - 2026-12-07
+
+### Changed
+- Mover DEUDA-METHODOS.md y MEJORAS.md al repo de documentacion
+- Anotar deuda frente a methodOS (pendiente, no en curso)
+- MEJORAS.md — auditoría de 6 dimensiones y hoja de ruta a enterprise
+- Bump hmac 0.12->0.13 + sha2 0.10->0.11 (coordinated RustCrypto upgrade) (#149)
+- Bump actions/cache from 5 to 6 (#131)
+- Bump actions/checkout from 5 to 7 (#111)
+- Bump rusqlite from 0.34.0 to 0.40.1 (#96)
+- Bump tower-http from 0.6.11 to 0.7.0 (#97)
+- Bump the cargo-minor-patch group across 1 directory with 8 updates (#135)
+
+### Fixed
+- Honor completion model selection
+- Stop logging prompts and device ids
+- Handle non-utf8 environment
+- Write secrets atomically with 0600
+- Redact debug secrets
+- Patch rustsec advisories
+- Preserve colons in model ids
+- Return Anthropic JSON rejections
+- Honor web fetch toggle in streaming
+- Validate requests before upstream
+- Apply max supported effort
+- Keep client WebFetch in harness
+- Preserve provider tool contracts
+
+### Security
+- MEJORAS.md — auditoría de 6 dimensiones y hoja de ruta a enterprise
+
+---
+
 ## [0.28.2] - 2026-07-11
 
 ### Fixed
