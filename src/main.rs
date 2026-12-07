@@ -222,6 +222,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // Issue #70: Log config source attribution (tracing must be initialized first)
     config.log_config_sources();
 
+    // SEC-09: pre-register configured ids so bounded metric labels keep them exact.
+    for id in config
+        .model_map
+        .keys()
+        .cloned()
+        .chain(config.model_map.values().map(|route| route.target_model.clone()))
+        .chain(config.reasoning_model.clone())
+        .chain(config.completion_model.clone())
+    {
+        crate::telemetry::metrics::register_model_label(&id);
+    }
+
     // v0.18.0: Install Prometheus metrics recorder
     let prometheus_handle =
         PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");

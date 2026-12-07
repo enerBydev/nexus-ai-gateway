@@ -4,6 +4,63 @@
 
 use crate::telemetry::fingerprint::ClientType;
 use metrics::{counter, gauge, histogram};
+use std::collections::HashSet;
+use std::sync::{OnceLock, RwLock};
+
+/// Upper bound on distinct model label values in this process. Unknown client-supplied
+/// ids beyond this collapse into `other`, preventing unbounded Prometheus series.
+const MAX_MODEL_LABELS: usize = 256;
+
+struct ModelLabelAllowlist {
+    max: usize,
+    seen: RwLock<HashSet<String>>,
+}
+
+impl ModelLabelAllowlist {
+    fn new(max: usize) -> Self {
+        Self { max, seen: RwLock::new(HashSet::new()) }
+    }
+
+    fn resolve(&self, model: &str) -> String {
+        let known = {
+            let seen = self.seen.read().unwrap_or_else(|e| e.into_inner());
+            seen.contains(model)
+        };
+        if known {
+            return model.to_string();
+        }
+        let mut seen = self.seen.write().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < self.max {
+            seen.insert(model.to_string());
+            return model.to_string();
+        }
+        "other".to_string()
+    }
+
+    fn register(&self, model: &str) {
+        let mut seen = self.seen.write().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < self.max {
+            seen.insert(model.to_string());
+        }
+    }
+}
+
+fn model_labels() -> &'static ModelLabelAllowlist {
+    static LABELS: OnceLock<ModelLabelAllowlist> = OnceLock::new();
+    LABELS.get_or_init(|| ModelLabelAllowlist::new(MAX_MODEL_LABELS))
+}
+
+/// Register configured model ids before serving so unknown clients cannot crowd them out.
+pub fn register_model_label(model: &str) {
+    if !model.trim().is_empty() {
+        model_labels().register(model);
+    }
+}
+
+/// Bounded label for a model id. Never returns an unbounded client-controlled value.
+pub fn model_label(model: &str) -> String {
+    model_labels().resolve(model)
+}
 
 /// Record a request classified by client type.
 /// Increments `nexus_requests_by_client_type` counter with the appropriate label.
@@ -27,7 +84,7 @@ pub fn record_unique_users(count: u64) {
 pub fn record_upstream_request(upstream_model: &str, upstream_name: &str, streaming: bool) {
     counter!(
         "nexus_upstream_requests_total",
-        "upstream_model" => upstream_model.to_string(),
+        "upstream_model" => model_label(upstream_model),
         "upstream_name" => upstream_name.to_string(),
         "streaming" => streaming.to_string(),
     )
@@ -39,7 +96,7 @@ pub fn record_upstream_request(upstream_model: &str, upstream_name: &str, stream
 pub fn record_upstream_duration(upstream_model: &str, upstream_name: &str, duration_secs: f64) {
     histogram!(
         "nexus_upstream_duration_seconds",
-        "upstream_model" => upstream_model.to_string(),
+        "upstream_model" => model_label(upstream_model),
         "upstream_name" => upstream_name.to_string(),
     )
     .record(duration_secs);
@@ -50,7 +107,7 @@ pub fn record_upstream_duration(upstream_model: &str, upstream_name: &str, durat
 pub fn record_upstream_error(upstream_model: &str, upstream_name: &str, error_class: &str) {
     counter!(
         "nexus_upstream_errors_total",
-        "upstream_model" => upstream_model.to_string(),
+        "upstream_model" => model_label(upstream_model),
         "upstream_name" => upstream_name.to_string(),
         "error_class" => error_class.to_string(),
     )
@@ -64,7 +121,7 @@ pub fn record_upstream_tokens(upstream_model: &str, input_tokens: u32, output_to
     if input_tokens > 0 {
         counter!(
             "nexus_upstream_tokens_total",
-            "upstream_model" => upstream_model.to_string(),
+            "upstream_model" => model_label(upstream_model),
             "direction" => "input",
         )
         .increment(input_tokens as u64);
@@ -72,7 +129,7 @@ pub fn record_upstream_tokens(upstream_model: &str, input_tokens: u32, output_to
     if output_tokens > 0 {
         counter!(
             "nexus_upstream_tokens_total",
-            "upstream_model" => upstream_model.to_string(),
+            "upstream_model" => model_label(upstream_model),
             "direction" => "output",
         )
         .increment(output_tokens as u64);
@@ -82,6 +139,15 @@ pub fn record_upstream_tokens(upstream_model: &str, input_tokens: u32, output_to
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_labels_are_bounded() {
+        let labels = ModelLabelAllowlist::new(2);
+        assert_eq!(labels.resolve("a"), "a");
+        assert_eq!(labels.resolve("b"), "b");
+        assert_eq!(labels.resolve("c"), "other");
+        assert_eq!(labels.resolve("a"), "a", "known labels stay exact");
+    }
 
     #[test]
     fn client_type_display_values() {

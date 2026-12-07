@@ -22,6 +22,20 @@ pub(crate) struct ModelSlot {
 /// Shared collection of per-model semaphores (+ queue depth, Issue #59).
 pub type ModelSemaphores = Arc<AsyncRwLock<HashMap<String, ModelSlot>>>;
 
+/// Upper bound on distinct semaphore entries. Beyond this, unknown models share one
+/// overflow slot (bounded memory, same pattern as the per-model breaker map).
+pub(crate) const MAX_SEMAPHORE_MODELS: usize = 256;
+
+fn overflow_model_slot(max_concurrent: usize) -> ModelSlot {
+    static OVERFLOW: std::sync::OnceLock<ModelSlot> = std::sync::OnceLock::new();
+    OVERFLOW
+        .get_or_init(|| ModelSlot {
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+        })
+        .clone()
+}
+
 /// Result of successfully acquiring a per-model concurrency permit (Issue #59). Carries
 /// capacity/backpressure info so callers can attach `x-ratelimit-*` response headers —
 /// including on SUCCESSFUL responses, so Claude Code can self-throttle before it ever
@@ -166,21 +180,30 @@ pub(crate) async fn acquire_model_permit(
         } else {
             drop(read);
             let mut write = semaphores.write().await;
-            write
-                .entry(model.to_string())
-                .or_insert_with(|| {
-                    tracing::info!(
-                        "[GUARD] Created concurrency semaphore for '{}' ({} permits, max_queue_depth={})",
-                        model,
-                        max_concurrent,
-                        max_queue_depth,
-                    );
-                    ModelSlot {
-                        semaphore: Arc::new(Semaphore::new(max_concurrent)),
-                        queue_depth: Arc::new(AtomicUsize::new(0)),
-                    }
-                })
-                .clone()
+            if write.len() >= MAX_SEMAPHORE_MODELS && !write.contains_key(model) {
+                tracing::warn!(
+                    "[GUARD] Model semaphore map at capacity ({}) — using shared overflow slot for '{}'",
+                    MAX_SEMAPHORE_MODELS,
+                    model
+                );
+                overflow_model_slot(max_concurrent)
+            } else {
+                write
+                    .entry(model.to_string())
+                    .or_insert_with(|| {
+                        tracing::info!(
+                            "[GUARD] Created concurrency semaphore for '{}' ({} permits, max_queue_depth={})",
+                            model,
+                            max_concurrent,
+                            max_queue_depth,
+                        );
+                        ModelSlot {
+                            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+                            queue_depth: Arc::new(AtomicUsize::new(0)),
+                        }
+                    })
+                    .clone()
+            }
         }
     };
 
@@ -274,6 +297,18 @@ mod queue_depth_tests {
 
     fn new_semaphores() -> ModelSemaphores {
         Arc::new(AsyncRwLock::new(HashMap::new()))
+    }
+
+    #[tokio::test]
+    async fn test_model_semaphore_map_is_bounded() {
+        let semaphores = new_semaphores();
+        for i in 0..(MAX_SEMAPHORE_MODELS + 5) {
+            let result = acquire_model_permit(&semaphores, &format!("unknown-{i}"), 2, 5, 20)
+                .await
+                .expect("permit");
+            drop(result.permit);
+        }
+        assert_eq!(semaphores.read().await.len(), MAX_SEMAPHORE_MODELS);
     }
 
     #[tokio::test]
