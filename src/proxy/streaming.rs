@@ -761,7 +761,7 @@ pub(crate) fn create_sse_stream(
                                                     if let Some(name) = &function.name {
                                                         _tool_call_name = Some(name.clone());
 
-                                                        if web_fetch::is_web_fetch_tool(name) {
+                                                        if web_fetch::is_web_fetch_server_tool(name) {
                                                             // B3 (Gap B): only set up the interception ONCE per turn.
                                                             // kimi can emit a duplicate web_fetch tool_call; without
                                                             // this guard the second one clears fetch_args_buffer and

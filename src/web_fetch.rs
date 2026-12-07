@@ -23,11 +23,16 @@ const MAX_CONTENT_CHARS: usize = 200_000;
 
 // ========== DETECCIÓN ==========
 
-/// Detecta si un nombre de tool es web_fetch
+/// Detect the Anthropic provider/server tool. Claude Code's `WebFetch` is deliberately
+/// excluded: it is a client/harness tool and its `tool_use` must return to the harness.
+pub fn is_web_fetch_server_tool(name: &str) -> bool {
+    name == "web_fetch" || name.starts_with("web_fetch_")
+}
+
+/// Detect either spelling for request-schema compatibility. Response interception must use
+/// `is_web_fetch_server_tool` so a client tool is never converted into a provider execution.
 pub fn is_web_fetch_tool(name: &str) -> bool {
-    name == "web_fetch"
-        || name.starts_with("web_fetch_") // web_fetch_20260209
-        || name == "WebFetch"
+    is_web_fetch_server_tool(name) || name == "WebFetch"
 }
 
 // ========== EJECUCIÓN ==========
@@ -378,6 +383,14 @@ mod tests {
         assert!(is_web_fetch_tool("WebFetch"));
         assert!(!is_web_fetch_tool("search"));
         assert!(!is_web_fetch_tool("fetch_markdown"));
+    }
+
+    #[test]
+    fn test_is_web_fetch_server_tool_excludes_client_tool() {
+        assert!(is_web_fetch_server_tool("web_fetch"));
+        assert!(is_web_fetch_server_tool("web_fetch_20250910"));
+        assert!(!is_web_fetch_server_tool("WebFetch"));
+        assert!(!is_web_fetch_server_tool("search"));
     }
 
     #[test]
