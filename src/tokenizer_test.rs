@@ -2,6 +2,19 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn calibration_map_is_bounded() {
+    let factors = CalibrationFactors::new();
+    for i in 0..(MAX_CALIBRATION_MODELS + 5) {
+        factors.update(&format!("m{i}"), 100, 110);
+    }
+    assert_eq!(factors.tracked_models(), MAX_CALIBRATION_MODELS);
+    assert_eq!(factors.observation_count("m0"), 1);
+    assert_eq!(factors.observation_count(&format!("m{MAX_CALIBRATION_MODELS}")), 0);
+    factors.update("m0", 100, 120);
+    assert_eq!(factors.observation_count("m0"), 2, "existing entries keep updating");
+}
+
+#[test]
 fn estimate_simple_message() {
     let req = json!({
         "messages": [{"role": "user", "content": "Hello world"}]

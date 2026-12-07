@@ -144,6 +144,9 @@ pub fn estimate_from_openai_request(req: &OpenAIRequest) -> u32 {
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+/// Upper bound on calibrated models; unknown ids beyond it keep factor 1.0.
+const MAX_CALIBRATION_MODELS: usize = 256;
+
 /// Per-model correction factor for tiktoken -> NIM calibration.
 ///
 /// Starts at 1.0 (no correction) and self-adjusts with each request.
@@ -189,6 +192,11 @@ impl CalibrationFactors {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
+    fn tracked_models(&self) -> usize {
+        self.data.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Apply the calibration factor to a raw tiktoken estimate.
     ///
     /// Returns `max(1, round(raw_estimate * factor))`.
@@ -213,6 +221,14 @@ impl CalibrationFactors {
 
         // v0.11.0 (MD-01): Single write lock for both factor + observation
         let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        if data.len() >= MAX_CALIBRATION_MODELS && !data.contains_key(model) {
+            tracing::debug!(
+                "[CALIB] Calibration map at capacity ({}) — ignoring '{}'",
+                MAX_CALIBRATION_MODELS,
+                model
+            );
+            return;
+        }
         let entry = data
             .entry(model.to_string())
             .or_insert(CalibrationEntry { factor: 1.0, observations: 0 });

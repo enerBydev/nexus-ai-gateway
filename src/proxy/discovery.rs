@@ -11,6 +11,27 @@ pub(crate) struct ProbeRegexes {
     pub(crate) max_total_tokens: regex::Regex,
 }
 
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn caps(n: u32) -> ModelCapabilities {
+        ModelCapabilities { max_total_tokens: n, probed_at: std::time::Instant::now() }
+    }
+
+    #[test]
+    fn cache_is_bounded_and_keeps_existing_entries() {
+        let mut cache = HashMap::new();
+        for i in 0..MAX_CACHE_MODELS {
+            assert!(insert_cached_model(&mut cache, &format!("m{i}"), caps(i as u32)));
+        }
+        assert!(!insert_cached_model(&mut cache, "new", caps(1)));
+        assert!(insert_cached_model(&mut cache, "m0", caps(999)));
+        assert_eq!(cache.len(), MAX_CACHE_MODELS);
+        assert_eq!(cache["m0"].max_total_tokens, 999);
+    }
+}
+
 pub(crate) fn probe_regexes() -> &'static ProbeRegexes {
     static RE: OnceLock<ProbeRegexes> = OnceLock::new();
     RE.get_or_init(|| ProbeRegexes {
@@ -27,6 +48,22 @@ pub struct ModelCapabilities {
 
 /// Cache for model capabilities, populated by probing NIM
 pub type ModelCache = Arc<AsyncRwLock<HashMap<String, ModelCapabilities>>>;
+
+/// Upper bound on cached model capabilities; a miss simply probes again.
+const MAX_CACHE_MODELS: usize = 256;
+
+/// Insert unless the cache is full, keeping configured/first-seen entries stable.
+fn insert_cached_model(
+    cache: &mut HashMap<String, ModelCapabilities>,
+    model: &str,
+    capabilities: ModelCapabilities,
+) -> bool {
+    if cache.len() >= MAX_CACHE_MODELS && !cache.contains_key(model) {
+        return false;
+    }
+    cache.insert(model.to_string(), capabilities);
+    true
+}
 
 /// Fallback context window used when runtime probing of a model fails.
 ///
@@ -213,10 +250,18 @@ pub async fn get_context_limit(
     // 3. Probe NIM
     if let Some(limit) = probe_model_limit(client, &base_url, api_key, model).await {
         let mut cache_write = cache.write().await;
-        cache_write.insert(
-            model.to_string(),
+        let cached = insert_cached_model(
+            &mut cache_write,
+            model,
             ModelCapabilities { max_total_tokens: limit, probed_at: std::time::Instant::now() },
         );
+        if !cached {
+            tracing::debug!(
+                "[SCAN] Model cache at capacity ({}) — not caching '{}'",
+                MAX_CACHE_MODELS,
+                model
+            );
+        }
         return limit;
     }
 

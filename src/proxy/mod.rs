@@ -283,7 +283,7 @@ pub async fn proxy_handler(
     // Phase 4.5: Capture request metrics
     let start = std::time::Instant::now();
     let is_streaming = req.stream.unwrap_or(false);
-    let model_name = req.model.clone();
+    let model_name = crate::telemetry::metrics::model_label(&req.model);
 
     // Phase 4.5: Record request counter
     counter!(
