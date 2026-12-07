@@ -30,6 +30,11 @@ pub fn is_web_fetch_tool(name: &str) -> bool {
         || name == "WebFetch"
 }
 
+/// Single gate shared by streaming and non-streaming: interception is opt-in.
+pub fn should_intercept(enabled: bool, name: &str) -> bool {
+    enabled && is_web_fetch_tool(name)
+}
+
 // ========== EJECUCIÓN ==========
 
 // v0.11.0 (CR-05): SSRF protection — block requests to internal/metadata endpoints
@@ -378,6 +383,15 @@ mod tests {
         assert!(is_web_fetch_tool("WebFetch"));
         assert!(!is_web_fetch_tool("search"));
         assert!(!is_web_fetch_tool("fetch_markdown"));
+    }
+
+    #[test]
+    fn test_should_intercept_requires_opt_in() {
+        for name in ["web_fetch", "web_fetch_20260209", "WebFetch"] {
+            assert!(should_intercept(true, name), "{name} with opt-in");
+            assert!(!should_intercept(false, name), "{name} without opt-in");
+        }
+        assert!(!should_intercept(true, "search"));
     }
 
     #[test]
