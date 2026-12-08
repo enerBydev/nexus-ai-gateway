@@ -27,16 +27,11 @@ SendSIGKILL=no
 # Environment: load from .env file
 EnvironmentFile=-%h/.nexus-ai-gateway.env
 
-# Logging — dual: journald (rotated) + file in the XDG state directory.
+# Logging via journald: systemd owns rotation, permissions and retention.
 SyslogIdentifier=nexus-ai-gateway
 StateDirectory=nexus-ai-gateway
 StateDirectoryMode=0700
-StandardOutput=append:%h/.local/state/nexus-ai-gateway/nexus-ai-gateway.log
-StandardError=append:%h/.local/state/nexus-ai-gateway/nexus-ai-gateway.log
 
-# Log rotation: install with
-#   sudo cp scripts/logrotate-nexus.conf /etc/logrotate.d/nexus-ai-gateway
-# For user-level: add to personal crontab or use logrotate --state
 
 # Hardening
 NoNewPrivileges=true

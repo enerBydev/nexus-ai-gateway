@@ -56,9 +56,11 @@ if [[ ! -x "${BINARY_PATH}" ]]; then
 fi
 ok "Binary found: ${BINARY_PATH}"
 
-# 1b. Binary freshness check — detect stale binary vs target/release
+# 1b. Binary freshness check — detect stale binary vs the real Cargo target dir
 # (Prevents the "CB death spiral" bug where systemd ran an old binary)
-BUILD_BINARY="${PWD}/target/release/${SERVICE_NAME}"
+TARGET_DIR=$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+    | grep -o '"target_directory":"[^"]*"' | head -1 | cut -d'"' -f4)
+BUILD_BINARY="${TARGET_DIR:-${CARGO_TARGET_DIR:-${PWD}/target}}/release/${SERVICE_NAME}"
 if [[ -x "${BUILD_BINARY}" ]]; then
     SERVICE_HASH=$(md5sum "${BINARY_PATH}" | cut -d' ' -f1)
     BUILD_HASH=$(md5sum "${BUILD_BINARY}" | cut -d' ' -f1)
@@ -116,6 +118,11 @@ if [[ -f "$LEGACY_PID_FILE" ]]; then
     rm -f "$LEGACY_PID_FILE"
 fi
 
+# Create state dir (0700) before systemd opens any service path
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nexus-ai-gateway"
+mkdir -p "${STATE_DIR}"
+chmod 700 "${STATE_DIR}"
+
 # Create systemd user dir
 mkdir -p "${USER_SERVICE_DIR}"
 
@@ -138,9 +145,10 @@ if ! loginctl show-user "$(whoami)" 2>/dev/null | grep -q "Linger=yes"; then
 fi
 ok "Linger: enabled (service survives logout)"
 
-# Start
-systemctl --user start "${SERVICE_NAME}"
-ok "Started!"
+# Restart: `start` is a no-op when the unit is already running and would keep
+# the old unit/binary in memory after daemon-reload.
+systemctl --user restart "${SERVICE_NAME}"
+ok "Restarted!"
 
 # Verify
 sleep 2
