@@ -312,7 +312,7 @@ tasks:
   service-logs:
     desc: Follow proxy service logs
     cmds:
-      - tail -f "${XDG_STATE_HOME:-$HOME/.local/state}/nexus-ai-gateway/nexus-ai-gateway.log"
+      - journalctl --user -u nexus-ai-gateway -f
 
   # VERSION MANAGEMENT
   version:

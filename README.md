@@ -223,7 +223,7 @@ flowchart TB
 
 | Path | Purpose |
 |---|---|
-| `~/.local/state/nexus-ai-gateway/` | File logs, scan snapshot and PID fallback |
+| `~/.local/state/nexus-ai-gateway/` | Scan snapshot and PID fallback (logs go to journald) |
 | `~/.local/share/nexus-ai-gateway/` | Telemetry database and secret |
 | `$XDG_RUNTIME_DIR/nexus-ai-gateway/` | PID file when the runtime directory exists |
 

@@ -1147,28 +1147,15 @@ mod service_file_tests {
             "Service file must NOT have ExecStartPre (can't be set when KillMode is process)"
         );
         assert!(
-            !service_content.contains("/tmp/nexus-ai-gateway.log"),
-            "logs must not live in world-writable /tmp"
+            !service_content.contains("StandardOutput=append:"),
+            "logs must go through journald, not a file opened by systemd"
         );
+        assert!(!service_content.contains("/tmp/nexus-ai-gateway.log"));
         assert!(service_content.contains("StateDirectory=nexus-ai-gateway"));
         assert!(service_content.contains("PrivateTmp=true"));
         assert!(service_content.contains(
             "ReadWritePaths=%h/.local/state/nexus-ai-gateway %h/.local/share/nexus-ai-gateway"
         ));
-    }
-}
-
-#[cfg(test)]
-mod logrotate_config_tests {
-    #[test]
-    fn test_logrotate_config_exists() {
-        let logrotate_content = include_str!("../../scripts/logrotate-nexus.conf");
-        assert!(logrotate_content.contains("__LOG_PATH__"));
-        assert!(!logrotate_content.contains("/tmp/nexus-ai-gateway.log"));
-        assert!(logrotate_content.contains("rotate 7"));
-        assert!(logrotate_content.contains("copytruncate"));
-        assert!(logrotate_content.contains("daily"));
-        assert!(logrotate_content.contains("compress"));
     }
 }
 
