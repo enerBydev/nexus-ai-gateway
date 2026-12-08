@@ -190,6 +190,10 @@ flowchart TB
 |----------|---------|-------------|
 | `PORT` | `8315` | HTTP server port |
 | `BIND_ADDR` | `127.0.0.1` | Listener bind address (loopback-only by default). Set `0.0.0.0` to expose on all interfaces (opt-in). Also `--bind`. Legacy `HOST` is deprecated/ignored |
+| `ADMIN_BIND_ADDR` | `127.0.0.1` | Bind address for the admin listener (`/metrics`, `/analytics`). Non-loopback requires `ADMIN_AUTH_TOKEN` |
+| `ADMIN_PORT` | `8316` | Admin listener port; must differ from `PORT` |
+| `ADMIN_AUTH_TOKEN` | — | Bearer token required by the admin listener when set |
+| `CLIENT_AUTH_TOKEN` | — | Optional token for `/v1/messages` (`x-api-key` or Bearer); disabled when unset |
 | `ALLOWED_IPS` | — | Optional comma-separated CIDR/IP allowlist (defense-in-depth). Empty = allow all; loopback always allowed |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:8315` | Comma-separated allowed origins |
 

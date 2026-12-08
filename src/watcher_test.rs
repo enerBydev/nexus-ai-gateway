@@ -296,6 +296,10 @@ fn config_has_config_path_field() {
     let config = Config {
         port: 8315,
         bind_addr: "127.0.0.1".to_string(),
+        admin_bind_addr: "127.0.0.1".to_string(),
+        admin_port: 8316,
+        admin_auth_token: None,
+        client_auth_token: None,
         base_url: "http://localhost:11434".to_string(),
         api_key: None,
         reasoning_model: None,
@@ -346,6 +350,10 @@ fn config_path_defaults_to_none() {
     let config = Config {
         port: 8315,
         bind_addr: "127.0.0.1".to_string(),
+        admin_bind_addr: "127.0.0.1".to_string(),
+        admin_port: 8316,
+        admin_auth_token: None,
+        client_auth_token: None,
         base_url: "http://localhost:11434".to_string(),
         api_key: None,
         reasoning_model: None,

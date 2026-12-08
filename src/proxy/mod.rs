@@ -587,6 +587,10 @@ mod validation_tests {
         crate::config::Config {
             port: 8315,
             bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
             base_url: "http://127.0.0.1:9".to_string(),
             api_key: None,
             reasoning_model: None,
@@ -843,6 +847,10 @@ mod context_window_tests {
         Config {
             port: 8315,
             bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
             base_url: "https://test.example.com".to_string(),
             api_key: Some("test-key".to_string()),
             reasoning_model: None,

@@ -1089,6 +1089,9 @@ mod fallback_tests {
     use crate::models::openai::OpenAIRequest;
 
     fn with_fallbacks<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        // FALLBACK_MODELS is process-global; serialize with every other env-mutating test.
+        let _guard =
+            crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = "FALLBACK_MODELS";
         let prev = std::env::var(key).ok();
         match value {
