@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.7] - 2026-12-08
+
+### Fixed
+- Revalidate redirects, pin IP and cap bytes
+
+---
+
 ## [0.28.6] - 2026-12-08
 
 ### Fixed
