@@ -40,8 +40,8 @@ pub struct Cli {
     pub daemon: bool,
 
     /// PID file path (used with daemon commands)
-    #[arg(long, value_name = "FILE", default_value = "/tmp/nexus-ai-gateway.pid")]
-    pub pid_file: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    pub pid_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -49,14 +49,14 @@ pub enum Command {
     /// Stop running daemon
     Stop {
         /// PID file path
-        #[arg(long, value_name = "FILE", default_value = "/tmp/nexus-ai-gateway.pid")]
-        pid_file: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        pid_file: Option<PathBuf>,
     },
     /// Check daemon status
     Status {
         /// PID file path
-        #[arg(long, value_name = "FILE", default_value = "/tmp/nexus-ai-gateway.pid")]
-        pid_file: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        pid_file: Option<PathBuf>,
     },
     /// Scan Claude Code binary for model IDs, tools, and capabilities
     Scan {

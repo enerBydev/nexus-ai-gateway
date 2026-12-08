@@ -217,6 +217,17 @@ flowchart TB
 | `WEB_FETCH_TIMEOUT_SECS` | `15` | Timeout for WebFetch requests |
 | `MAX_REQUEST_BODY_BYTES` | `33554432` | Maximum accepted request body (32 MiB). Raise for very large contexts; rejects with an Anthropic `413 request_too_large` JSON error |
 | `NEXUS_DUMP_REQUESTS` | `false` | With `VERBOSE`, dump full request bodies (prompts included; metadata identifiers redacted). Keep off for shared logs |
+| `EDIT_RESCUE_ENABLED` | `false` | Allow `edit_rescue` to rewrite workspace files. Under systemd, also add the workspace to `ReadWritePaths` |
+
+#### State and logs
+
+| Path | Purpose |
+|---|---|
+| `~/.local/state/nexus-ai-gateway/` | File logs, scan snapshot and PID fallback |
+| `~/.local/share/nexus-ai-gateway/` | Telemetry database and secret |
+| `$XDG_RUNTIME_DIR/nexus-ai-gateway/` | PID file when the runtime directory exists |
+
+`XDG_STATE_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` override the defaults. Legacy files in `/tmp` are reported at startup and never deleted automatically.
 
 #### Circuit Breaker
 

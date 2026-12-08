@@ -333,6 +333,7 @@ fn config_has_config_path_field() {
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
         max_request_body_bytes: 32 * 1024 * 1024,
+        edit_rescue_enabled: false,
     };
 
     assert_eq!(
@@ -387,6 +388,7 @@ fn config_path_defaults_to_none() {
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
         max_request_body_bytes: 32 * 1024 * 1024,
+        edit_rescue_enabled: false,
     };
 
     assert!(

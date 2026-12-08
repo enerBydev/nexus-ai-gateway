@@ -165,6 +165,8 @@ pub struct Config {
     /// Maximum accepted request body. Large contexts exceed Axum's 2 MiB default.
     /// Configurable via `MAX_REQUEST_BODY_BYTES` (default 32 MiB).
     pub max_request_body_bytes: usize,
+    /// Opt-in workspace edit rescue (writes outside the gateway's data dirs).
+    pub edit_rescue_enabled: bool,
 }
 
 impl Config {
@@ -584,6 +586,10 @@ impl Config {
             .filter(|&v| v > 0);
 
         // Large-context requests exceed Axum's 2 MiB default body limit.
+        let edit_rescue_enabled = Self::get_from_map(data, "EDIT_RESCUE_ENABLED")
+            .map(|v| v == "1" || v.to_lowercase() == "true")
+            .unwrap_or(false);
+
         let max_request_body_bytes = Self::get_from_map(data, "MAX_REQUEST_BODY_BYTES")
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v >= 1024)
@@ -707,6 +713,7 @@ impl Config {
             disable_thinking_models,
             thinking_budget_tokens,
             max_request_body_bytes,
+            edit_rescue_enabled,
         })
     }
 
@@ -971,6 +978,15 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         assert_eq!(config.telemetry_beacon_url.as_deref(), Some("https://example.com/beacon"));
         assert_eq!(config.beacon_auth_token.as_deref(), Some("token"));
+    }
+
+    #[test]
+    fn test_edit_rescue_is_opt_in() {
+        let config = Config::from_map(&make_test_map()).unwrap();
+        assert!(!config.edit_rescue_enabled);
+        let mut map = make_test_map();
+        map.insert("EDIT_RESCUE_ENABLED".to_string(), "true".to_string());
+        assert!(Config::from_map(&map).unwrap().edit_rescue_enabled);
     }
 
     #[test]

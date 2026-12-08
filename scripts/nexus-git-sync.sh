@@ -26,7 +26,9 @@ set -euo pipefail
 # ───────────────────────────────────────────────────────────────
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG_FILE="/tmp/nexus-git-sync.log"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nexus-ai-gateway"
+mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"
+LOG_FILE="$STATE_DIR/nexus-git-sync.log"
 SERVICE_NAME="nexus-git-sync"
 POLL_INTERVAL=60         # seconds between fetch checks
 MAX_PULL_RETRIES=3       # retries if pull fails (lock contention)
