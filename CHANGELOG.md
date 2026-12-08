@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.10] - 2026-12-08
+
+### Fixed
+- Log via journald and restart on install
+
+---
+
 ## [0.28.9] - 2026-12-08
 
 ### Changed
