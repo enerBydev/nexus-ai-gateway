@@ -157,7 +157,6 @@ pub(crate) async fn handle_streaming(
         _circuit_breaker,
         shutdown_token,
         config.clone(),
-        client.clone(),
     );
 
     let mut headers = HeaderMap::new();
@@ -203,10 +202,9 @@ pub(crate) fn create_sse_stream(
     cc_context_window: u32, // Issue #28: resolved dynamically
     _circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     shutdown_token: CancellationToken,
-    // Issue #64/#65 (Solution A): shared HTTP client + config so the streaming WebFetch
-    // interceptor can delegate to web_fetch::execute_fetch() (validated, UTF-8-safe).
+    // Issue #64/#65 (Solution A): config for the streaming WebFetch interceptor, which
+    // delegates to web_fetch::execute_fetch() (validated, UTF-8-safe, pinned client).
     config: Arc<Config>,
-    client: Client,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     // Issue #76: stream-lifetime timer for nexus_upstream_duration_seconds (stream start to
     // message_stop).
@@ -402,7 +400,7 @@ pub(crate) fn create_sse_stream(
                                             "Error: Could not extract valid URL".to_string()
                                         } else {
                                             tracing::info!("[WebFetch/Stream] Executing fetch for: {} (flushed at [DONE])", fetch_url);
-                                            web_fetch::execute_fetch(&client, &fetch_url, &config)
+                                            web_fetch::execute_fetch(&fetch_url, &config)
                                                 .await
                                                 .unwrap_or_else(|e| format!("Error fetching {}: {}", fetch_url, e))
                                         };
@@ -884,7 +882,7 @@ pub(crate) fn create_sse_stream(
                                                     "Error: Could not extract valid URL".to_string()
                                                 } else {
                                                     tracing::info!("[WebFetch/Stream] Executing fetch for: {}", fetch_url);
-                                                    web_fetch::execute_fetch(&client, &fetch_url, &config)
+                                                    web_fetch::execute_fetch(&fetch_url, &config)
                                                         .await
                                                         .unwrap_or_else(|e| format!("Error fetching {}: {}", fetch_url, e))
                                                 };
