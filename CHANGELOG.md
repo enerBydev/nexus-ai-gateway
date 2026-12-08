@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.13] - 2026-12-08
+
+### Fixed
+- Scan a staged directory for the sbom
+
+---
+
 ## [0.28.12] - 2026-12-08
 
 ### Fixed
