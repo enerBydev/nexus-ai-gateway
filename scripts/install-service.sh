@@ -192,11 +192,18 @@ fi
 # Health check
 sleep 1
 PORT=$(grep "^PORT=" "${ENV_FILE}" 2>/dev/null | cut -d= -f2 || echo "8315")
-HEALTH=$(curl -s --max-time 3 "http://localhost:${PORT}/health" 2>/dev/null)
+# The gateway scans Claude Code and probes models before opening the port, so retry
+# instead of letting `set -e` abort on the first curl failure.
+HEALTH=""
+for _ in $(seq 1 30); do
+    HEALTH=$(curl -s --max-time 2 "http://localhost:${PORT}/health" 2>/dev/null || true)
+    [[ "${HEALTH}" == "OK" ]] && break
+    sleep 1
+done
 if [[ "${HEALTH}" == "OK" ]]; then
     ok "Health check: OK (port ${PORT})"
 else
-    warn "Health check failed (port ${PORT} may need a moment)"
+    warn "Health check failed after 30s (port ${PORT}) — inspect: journalctl --user -u ${SERVICE_NAME}"
 fi
 
 echo ""
