@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.6] - 2026-12-08
+
+### Fixed
+- Make beacon opt-in without shared secrets
+
+---
+
 ## [0.28.5] - 2026-12-07
 
 ### Fixed
