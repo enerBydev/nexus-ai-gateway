@@ -6,11 +6,13 @@
 
 use crate::config::Config;
 use crate::error::ProxyError;
+use futures::StreamExt;
 // use ipnet::IpNet;
 use regex::Regex;
 use reqwest::Client;
+use reqwest::Url;
 use serde_json::Value;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 /// User-Agent que simula Chrome para evitar bloqueos
@@ -20,6 +22,12 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) \
 
 /// Maximum characters in response (~50k tokens)
 const MAX_CONTENT_CHARS: usize = 200_000;
+
+/// Hard cap on bytes read from the network before decoding (SEC-04).
+const MAX_CONTENT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum redirects followed, each revalidated (SEC-04).
+const MAX_REDIRECTS: usize = 5;
 
 // ========== DETECCIÓN ==========
 
@@ -123,24 +131,21 @@ fn is_private_ip(ip: IpAddr) -> bool {
 ///
 /// Note: a strict TOCTOU gap remains between resolve and connect; for the proxy's threat
 /// model (model-driven fetches) this DNS check plus `is_url_safe()` is a strong mitigation.
-async fn verify_host_resolves_public(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
-    let host = parsed.host_str().ok_or_else(|| "URL has no host".to_string())?;
+async fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
 
     // Host is an IP literal (IPv4 or IPv6): validate directly, no DNS needed.
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = bare.parse::<IpAddr>() {
         return if is_private_ip(ip) {
             Err(format!("host is a private/loopback IP ({ip})"))
         } else {
-            Ok(())
+            Ok(vec![SocketAddr::new(ip, port)])
         };
     }
 
     // Hostname: resolve and verify EVERY returned address is public.
-    // CodeRabbit: bound the DNS lookup so a slow/unresponsive authoritative nameserver
-    // (attacker-controlled, since fetches are model-driven) cannot stall the request path.
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+    // Bound the lookup so an attacker-controlled nameserver cannot stall the request path.
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::lookup_host((host, port)),
     )
@@ -156,91 +161,227 @@ async fn verify_host_resolves_public(url: &str) -> Result<(), String> {
             return Err(format!("'{host}' resolves to private/loopback IP {}", addr.ip()));
         }
     }
-    Ok(())
+    Ok(addrs)
+}
+
+#[cfg(test)]
+async fn verify_host_resolves_public(url: &str) -> Result<(), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+    let host = parsed.host_str().ok_or_else(|| "URL has no host".to_string())?;
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    resolve_public_addrs(host, port).await.map(|_| ())
+}
+
+/// Resolve the next redirect target and reject unsafe schemes or TLS downgrades.
+fn redirect_target(current: &Url, location: &str) -> Result<Url, ProxyError> {
+    let next = current
+        .join(location)
+        .map_err(|e| ProxyError::WebFetch(format!("Invalid redirect target '{location}': {e}")))?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(ProxyError::WebFetch(format!(
+            "Redirect to unsupported scheme '{}' rejected",
+            next.scheme()
+        )));
+    }
+    if current.scheme() == "https" && next.scheme() == "http" {
+        return Err(ProxyError::WebFetch("Redirect from HTTPS to plain HTTP rejected".to_string()));
+    }
+    Ok(next)
+}
+
+/// Build a client that does not follow redirects and pins `host` to the verified address.
+fn pinned_client(host: &str, addr: SocketAddr, timeout: Duration) -> Result<Client, ProxyError> {
+    let builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .tcp_nodelay(true);
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let builder =
+        if bare.parse::<IpAddr>().is_ok() { builder } else { builder.resolve(host, addr) };
+    builder.build().map_err(|e| ProxyError::WebFetch(format!("Failed to build fetch client: {e}")))
+}
+
+/// Collect a byte stream up to `max_bytes`, reporting whether it was truncated.
+async fn collect_capped<S, E>(stream: S, max_bytes: usize) -> Result<(Vec<u8>, bool), E>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>>,
+    E: std::fmt::Display,
+{
+    let mut stream = std::pin::pin!(stream);
+    let mut collected = Vec::with_capacity(64 * 1024);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if collected.len() + chunk.len() > max_bytes {
+            let remaining = max_bytes.saturating_sub(collected.len());
+            collected.extend_from_slice(&chunk[..remaining]);
+            return Ok((collected, true));
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    Ok((collected, false))
+}
+
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    content_type.split(';').find_map(|part| {
+        part.trim()
+            .strip_prefix("charset=")
+            .map(|charset| charset.trim_matches('"').to_ascii_lowercase())
+    })
+}
+
+/// Decode bytes using the declared charset; unknown charsets fall back lossily.
+fn decode_body(bytes: &[u8], content_type: &str) -> String {
+    match charset_from_content_type(content_type).as_deref() {
+        Some("iso-8859-1" | "latin1" | "latin-1") => bytes.iter().map(|&b| b as char).collect(),
+        Some("windows-1252" | "cp1252") => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80 => '\u{20ac}',
+                0x82 => '\u{201a}',
+                0x83 => '\u{0192}',
+                0x84 => '\u{201e}',
+                0x85 => '\u{2026}',
+                0x86 => '\u{2020}',
+                0x87 => '\u{2021}',
+                0x88 => '\u{02c6}',
+                0x89 => '\u{2030}',
+                0x8a => '\u{0160}',
+                0x8b => '\u{2039}',
+                0x8c => '\u{0152}',
+                0x8e => '\u{017d}',
+                0x91 => '\u{2018}',
+                0x92 => '\u{2019}',
+                0x93 => '\u{201c}',
+                0x94 => '\u{201d}',
+                0x95 => '\u{2022}',
+                0x96 => '\u{2013}',
+                0x97 => '\u{2014}',
+                0x98 => '\u{02dc}',
+                0x99 => '\u{2122}',
+                0x9a => '\u{0161}',
+                0x9b => '\u{203a}',
+                0x9c => '\u{0153}',
+                0x9e => '\u{017e}',
+                0x9f => '\u{0178}',
+                _ => b as char,
+            })
+            .collect(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// Ejecuta HTTP GET y devuelve contenido como texto
-pub async fn execute_fetch(
-    client: &Client,
-    url: &str,
-    config: &Config,
-) -> Result<String, ProxyError> {
+pub async fn execute_fetch(url: &str, config: &Config) -> Result<String, ProxyError> {
     tracing::info!("[WebFetch] Intercepted: fetching {}", url);
 
-    // Validar URL
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(ProxyError::WebFetch(format!(
-            "Invalid URL (must start with http/https): {}",
-            url
-        )));
+    let mut current =
+        Url::parse(url).map_err(|e| ProxyError::WebFetch(format!("Invalid URL: {e}")))?;
+    let timeout = Duration::from_secs(config.web_fetch_timeout_secs);
+
+    for hop in 0..=MAX_REDIRECTS {
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err(ProxyError::WebFetch(format!(
+                "URL blocked by security policy (unsupported scheme '{}')",
+                current.scheme()
+            )));
+        }
+        // Fast string pre-filter on EVERY hop, before any resolution.
+        if !is_url_safe(current.as_str()) {
+            tracing::warn!("[GUARD] SSRF blocked: {}", current);
+            return Err(ProxyError::WebFetch(format!(
+                "URL blocked by security policy (internal/metadata address): {}",
+                current
+            )));
+        }
+
+        let host = current
+            .host_str()
+            .ok_or_else(|| ProxyError::WebFetch("URL has no host".to_string()))?
+            .to_string();
+        let port = current
+            .port_or_known_default()
+            .ok_or_else(|| ProxyError::WebFetch("URL has no port".to_string()))?;
+
+        // Revalidate every hop and pin the verified address: the connection cannot be
+        // rebound to another IP by DNS between the check and the request.
+        let addrs = resolve_public_addrs(&host, port).await.map_err(|reason| {
+            tracing::warn!("[GUARD] SSRF blocked ({}): {}", reason, current);
+            ProxyError::WebFetch(format!(
+                "URL blocked by security policy (resolves to internal address): {reason}"
+            ))
+        })?;
+        let client = pinned_client(&host, addrs[0], timeout)?;
+
+        let response = client
+            .get(current.clone())
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9,es;q=0.8")
+            .send()
+            .await
+            .map_err(|e| {
+                ProxyError::WebFetch(format!("HTTP request failed for {}: {}", current, e))
+            })?;
+
+        let status = response.status();
+        if status.is_redirection() {
+            if hop == MAX_REDIRECTS {
+                return Err(ProxyError::WebFetch(format!(
+                    "Too many redirects (max {}) for {}",
+                    MAX_REDIRECTS, url
+                )));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    ProxyError::WebFetch(format!(
+                        "Redirect {} without a valid Location from {}",
+                        status, current
+                    ))
+                })?;
+            tracing::info!("[WebFetch] Redirect {} -> {}", current, location);
+            current = redirect_target(&current, location)?;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(ProxyError::WebFetch(format!("HTTP {} for {}", status, current)));
+        }
+
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        let (bytes, truncated) =
+            collect_capped(response.bytes_stream(), MAX_CONTENT_BYTES)
+                .await
+                .map_err(|e| ProxyError::WebFetch(format!("Failed to read body: {e}")))?;
+        let body = decode_body(&bytes, &content_type);
+
+        let mut text =
+            if content_type.contains("application/json") || content_type.contains("text/plain") {
+                body
+            } else {
+                strip_html_tags(&body)
+            };
+        if truncated {
+            text.push_str(&format!("\n\n[Content truncated at {} bytes]", MAX_CONTENT_BYTES));
+        }
+        let truncated_text = truncate_content(&text);
+        tracing::info!(
+            "[WebFetch] {} bytes read (truncated={}), {} chars returned",
+            bytes.len(),
+            truncated,
+            truncated_text.len()
+        );
+        return Ok(truncated_text);
     }
 
-    // v0.11.0 (CR-05): SSRF protection — fast string pre-filter (internal/metadata hosts).
-    if !is_url_safe(url) {
-        tracing::warn!("[GUARD] SSRF blocked: {}", url);
-        return Err(ProxyError::WebFetch(format!(
-            "URL blocked by security policy (internal/metadata address): {}",
-            url
-        )));
-    }
-
-    // Issue #64: DNS-aware SSRF guard — resolve the host and reject private/loopback IPs.
-    // Closes DNS rebinding and numeric-encoding bypasses the string filter above misses.
-    if let Err(reason) = verify_host_resolves_public(url).await {
-        tracing::warn!("[GUARD] SSRF blocked ({}): {}", reason, url);
-        return Err(ProxyError::WebFetch(format!(
-            "URL blocked by security policy (resolves to internal address): {}",
-            url
-        )));
-    }
-
-    // HTTP GET con timeout y User-Agent
-    let response = client
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header("Accept-Language", "en-US,en;q=0.9,es;q=0.8")
-        .timeout(Duration::from_secs(config.web_fetch_timeout_secs))
-        .send()
-        .await
-        .map_err(|e| ProxyError::WebFetch(format!("HTTP request failed for {}: {}", url, e)))?;
-
-    let status = response.status();
-    if !status.is_success() {
-        return Err(ProxyError::WebFetch(format!("HTTP {} for {}", status, url)));
-    }
-
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    let body = response
-        .text()
-        .await
-        .map_err(|e| ProxyError::WebFetch(format!("Failed to read body: {}", e)))?;
-
-    // Si es JSON, devolver raw
-    if content_type.contains("application/json") {
-        let truncated = truncate_content(&body);
-        tracing::info!("[WebFetch] JSON response: {} bytes", truncated.len());
-        return Ok(truncated);
-    }
-
-    // Si es texto plano, devolver raw
-    if content_type.contains("text/plain") {
-        let truncated = truncate_content(&body);
-        tracing::info!("[WebFetch] Plain text: {} bytes", truncated.len());
-        return Ok(truncated);
-    }
-
-    // Si es HTML, strip tags
-    let text = strip_html_tags(&body);
-    let truncated = truncate_content(&text);
-    tracing::info!("[WebFetch] HTML->text: {} -> {} bytes", body.len(), truncated.len());
-    Ok(truncated)
+    Err(ProxyError::WebFetch(format!("Too many redirects (max {}) for {}", MAX_REDIRECTS, url)))
 }
 
 // v0.11.0 (HI-02): Cached regex patterns — compiled once, reused on every call
@@ -380,6 +521,37 @@ pub fn extract_url_from_raw(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_rejects_https_downgrade() {
+        let base = Url::parse("https://example.com/a").unwrap();
+        assert!(redirect_target(&base, "http://example.com/b").is_err());
+    }
+
+    #[test]
+    fn redirect_resolves_relative_and_rejects_bad_scheme() {
+        let base = Url::parse("https://example.com/a/b").unwrap();
+        assert_eq!(redirect_target(&base, "../c").unwrap().as_str(), "https://example.com/c");
+        assert!(redirect_target(&base, "file:///etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn collect_capped_stops_at_limit() {
+        use bytes::Bytes;
+        let chunks: Vec<Result<Bytes, std::io::Error>> =
+            vec![Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678"))];
+        let (body, truncated) = collect_capped(futures::stream::iter(chunks), 6).await.unwrap();
+        assert_eq!(body, b"123456");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn decode_body_honors_charset() {
+        assert_eq!(decode_body(&[0xE9], "text/plain; charset=iso-8859-1"), "é");
+        assert_eq!(decode_body(&[0x80], "text/html; charset=windows-1252"), "€");
+        assert_eq!(decode_body(b"ok", "text/plain"), "ok");
+        assert_eq!(decode_body(&[0xFF], "text/plain"), "\u{fffd}");
+    }
 
     #[test]
     fn test_is_web_fetch_tool() {

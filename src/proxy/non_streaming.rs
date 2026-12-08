@@ -158,7 +158,7 @@ pub(crate) async fn handle_non_streaming(
             let fetch_url = web_fetch::extract_url(&input)
                 .ok_or_else(|| ProxyError::WebFetch("No URL in web_fetch input".into()))?;
 
-            let content = web_fetch::execute_fetch(&client, &fetch_url, &config)
+            let content = web_fetch::execute_fetch(&fetch_url, &config)
                 .await
                 .unwrap_or_else(|e| format!("Error fetching {}: {}", fetch_url, e));
 
