@@ -1,4 +1,5 @@
 mod access_control;
+mod auth;
 mod circuit_breaker;
 mod cli;
 mod config;
@@ -427,16 +428,26 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     };
 
     let max_request_body_bytes = config.load().max_request_body_bytes;
-    let app = Router::new()
+    let (admin_auth_token, client_auth_token) = {
+        let cfg = config.load();
+        (cfg.admin_auth_token.clone(), cfg.client_auth_token.clone())
+    };
+    // Client auth is scoped to the model routes: /health and unknown paths stay probeable.
+    let mut messages = Router::new()
         .route(
             "/v1/messages",
             post(proxy::proxy_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes)),
         )
-        .route("/v1/messages/count_tokens", post(count_tokens_handler))
+        .route("/v1/messages/count_tokens", post(count_tokens_handler));
+    if let Some(token) = client_auth_token {
+        tracing::info!("Client authentication: enabled for /v1/messages");
+        messages =
+            messages.route_layer(axum::middleware::from_fn_with_state(token, auth::require_token));
+    }
+    let app = Router::new()
         .route("/health", axum::routing::get(health_handler))
-        .route("/metrics", axum::routing::get(metrics_handler))
-        .route("/analytics", axum::routing::get(analytics_handler))
+        .merge(messages)
         .layer(Extension(config.clone()))
         .layer(Extension(client))
         .layer(Extension(model_cache))
@@ -472,19 +483,56 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             allowlist.len()
         );
         app.layer(axum::middleware::from_fn_with_state(
+            allowlist.clone(),
+            access_control::ip_allowlist_middleware,
+        ))
+    };
+
+    // SEC-05: admin surface (metrics/analytics) lives on its own listener.
+    let mut admin_app = Router::new()
+        .route("/metrics", axum::routing::get(metrics_handler))
+        .route("/analytics", axum::routing::get(analytics_handler))
+        .route("/health", axum::routing::get(health_handler))
+        .layer(Extension(prometheus_handle.clone()))
+        .layer(Extension(telemetry_ctx.clone()));
+    if let Some(token) = admin_auth_token {
+        tracing::info!("Admin authentication: enabled");
+        admin_app =
+            admin_app.layer(axum::middleware::from_fn_with_state(token, auth::require_token));
+    } else {
+        tracing::warn!("Admin authentication: disabled (ADMIN_AUTH_TOKEN not set)");
+    }
+    let admin_app = if allowlist_configured {
+        admin_app.layer(axum::middleware::from_fn_with_state(
             allowlist,
             access_control::ip_allowlist_middleware,
         ))
+    } else {
+        admin_app
     };
 
     // Issue #78: bind to the configured address (default 127.0.0.1, opt-in 0.0.0.0)
     // instead of the previously hardcoded 0.0.0.0 (v0.11.0 CR-04). Build a typed
     // SocketAddr so IPv6 binds (e.g. [::1]) are formatted correctly.
-    let addr = {
+    let (addr, admin_addr) = {
         let cfg = config.load();
-        Config::resolve_socket_addr(&cfg.bind_addr, cfg.port)?
+        if auth::admin_bind_requires_token(&cfg.admin_bind_addr, cfg.admin_auth_token.as_deref()) {
+            anyhow::bail!(
+                "ADMIN_BIND_ADDR={} is not loopback and ADMIN_AUTH_TOKEN is not set; refusing to expose /metrics and /analytics",
+                cfg.admin_bind_addr
+            );
+        }
+        let addr = Config::resolve_socket_addr(&cfg.bind_addr, cfg.port)?;
+        let admin_addr = Config::resolve_socket_addr(&cfg.admin_bind_addr, cfg.admin_port)?;
+        if addr == admin_addr {
+            anyhow::bail!(
+                "Admin listener must differ from the main listener (both {addr}); set ADMIN_PORT or ADMIN_BIND_ADDR"
+            );
+        }
+        (addr, admin_addr)
     };
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
 
     // Issue #78: warn loudly when reachable beyond localhost so exposure is never silent.
     // The warning escalates when no ALLOWED_IPS is configured (fully open proxy).
@@ -503,6 +551,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     }
 
     tracing::info!("Listening on {}", addr);
+    tracing::info!("Admin listener on {} (/metrics, /analytics)", admin_addr);
     tracing::info!("Proxy ready to accept requests");
     {
         let cfg = config.load();
@@ -699,6 +748,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // 3. We then cancel server_shutdown_token -> server stops accepting
     // 4. Drain timeout starts -> races against server task completing
     let server_shutdown_token = tokio_util::sync::CancellationToken::new();
+    let admin_ct_for_graceful = server_shutdown_token.clone();
+    let admin_handle = tokio::spawn(async move {
+        axum::serve(
+            admin_listener,
+            admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { admin_ct_for_graceful.cancelled().await })
+        .await
+    });
     let server_ct_for_graceful = server_shutdown_token.clone();
     let server_handle = tokio::spawn(async move {
         axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
@@ -739,6 +797,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             );
         }
     }
+    let _ = admin_handle.await;
 
     Ok(())
 }

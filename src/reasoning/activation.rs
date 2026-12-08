@@ -141,6 +141,10 @@ mod tests {
         Config {
             port: 8315,
             bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
             base_url: "http://localhost:11434".to_string(),
             api_key: Some("test".to_string()),
             reasoning_model: None,

@@ -96,6 +96,13 @@ pub struct Config {
     /// Listener bind address (Issue #78). Default `127.0.0.1` (loopback-only).
     /// Set `BIND_ADDR=0.0.0.0` (or `--bind 0.0.0.0`) to expose on all interfaces — opt-in.
     pub bind_addr: String,
+    /// Separate listener for /metrics and /analytics (SEC-05).
+    pub admin_bind_addr: String,
+    pub admin_port: u16,
+    /// Bearer token required by the admin listener when set.
+    pub admin_auth_token: Option<String>,
+    /// Optional token required from clients on /v1/messages; disabled when unset.
+    pub client_auth_token: Option<String>,
     pub base_url: String,
     pub api_key: Option<String>,
     pub reasoning_model: Option<String>,
@@ -337,6 +344,16 @@ impl Config {
             Self::get_from_map(data, "BIND_ADDR"),
             Self::get_from_map(data, "HOST"),
         );
+        let admin_bind_addr = Self::normalize_bind_addr(
+            &Self::get_from_map(data, "ADMIN_BIND_ADDR").unwrap_or_else(|| "127.0.0.1".to_string()),
+        );
+        let admin_port =
+            Self::get_from_map(data, "ADMIN_PORT").and_then(|v| v.parse().ok()).unwrap_or(8316);
+        let read_optional_secret = |key: &str| {
+            Self::get_from_map(data, key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        };
+        let admin_auth_token = read_optional_secret("ADMIN_AUTH_TOKEN");
+        let client_auth_token = read_optional_secret("CLIENT_AUTH_TOKEN");
 
         let base_url = Self::get_from_map(data, "UPSTREAM_BASE_URL").ok_or_else(|| {
             anyhow::anyhow!(
@@ -653,6 +670,10 @@ impl Config {
         Ok(Config {
             port,
             bind_addr,
+            admin_bind_addr,
+            admin_port,
+            admin_auth_token,
+            client_auth_token,
             base_url,
             api_key,
             reasoning_model,
@@ -950,6 +971,29 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         assert_eq!(config.telemetry_beacon_url.as_deref(), Some("https://example.com/beacon"));
         assert_eq!(config.beacon_auth_token.as_deref(), Some("token"));
+    }
+
+    #[test]
+    fn test_admin_listener_defaults() {
+        let config = Config::from_map(&make_test_map()).unwrap();
+        assert_eq!(config.admin_bind_addr, "127.0.0.1");
+        assert_eq!(config.admin_port, 8316);
+        assert!(config.admin_auth_token.is_none());
+        assert!(config.client_auth_token.is_none());
+    }
+
+    #[test]
+    fn test_admin_and_client_tokens_parsed() {
+        let mut map = make_test_map();
+        map.insert("ADMIN_BIND_ADDR".to_string(), "0.0.0.0".to_string());
+        map.insert("ADMIN_PORT".to_string(), "9316".to_string());
+        map.insert("ADMIN_AUTH_TOKEN".to_string(), " admin ".to_string());
+        map.insert("CLIENT_AUTH_TOKEN".to_string(), "client".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.admin_bind_addr, "0.0.0.0");
+        assert_eq!(config.admin_port, 9316);
+        assert_eq!(config.admin_auth_token.as_deref(), Some("admin"));
+        assert_eq!(config.client_auth_token.as_deref(), Some("client"));
     }
 
     #[cfg(unix)]
