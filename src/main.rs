@@ -260,9 +260,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         );
     }
 
-    // Spawn daily beacon task (if configured)
+    // Spawn daily beacon task only when URL and explicit token are configured.
+    if config.telemetry_beacon_url.is_some() && config.beacon_auth_token.is_none() {
+        tracing::warn!("[WARN] Telemetry beacon not started: BEACON_AUTH_TOKEN is not set");
+    }
     if let Some(ref beacon_url) = config.telemetry_beacon_url {
-        if let Some(ref tctx) = telemetry_ctx {
+        if let (Some(tctx), Some(auth_token)) =
+            (telemetry_ctx.as_ref(), config.beacon_auth_token.as_ref())
+        {
             let beacon_config = crate::telemetry::beacon::BeaconConfig {
                 url: beacon_url.clone(),
                 instance_id: crate::telemetry::beacon::compute_instance_id(
@@ -270,7 +275,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     tctx.secret.as_bytes(),
                 ),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                auth_token: config.beacon_auth_token.clone().unwrap_or_default(),
+                auth_token: auth_token.clone(),
             };
             let store = tctx.store.clone();
             tokio::spawn(async move {

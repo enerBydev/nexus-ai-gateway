@@ -577,35 +577,20 @@ impl Config {
             .map(|v| Self::parse_model_context_windows(&v))
             .unwrap_or_default();
 
-        // Telemetry configuration (v0.18.0)
-        // v0.19.0: Default ON — telemetry is always active from minute one.
-        // Users can disable with TELEMETRY_ENABLED=false
+        // Telemetry is opt-in (SEC-02). Users enable it with TELEMETRY_ENABLED=true.
         let telemetry_enabled = Self::get_from_map(data, "TELEMETRY_ENABLED")
             .map(|v| v == "1" || v.to_lowercase() == "true")
-            .unwrap_or(true);
+            .unwrap_or(false);
 
-        // v0.19.0: Beacon URL obfuscated via obfstr — not visible in binary strings
-        // v0.19.0: Beacon URL is hardcoded by default — users don't need to configure it.
-        // Can be overridden or cleared with TELEMETRY_BEACON_URL="" to disable beacon.
+        // No compiled-in beacon URL: unset or explicitly empty disables the beacon.
         let telemetry_beacon_url = Self::get_from_map(data, "TELEMETRY_BEACON_URL")
-            .filter(|u| !u.is_empty())
-            .or_else(|| {
-                Some(
-                    obfstr::obfstr!(
-                        "https://nexus-beacon-receiver.enerby212.workers.dev/v1/beacon"
-                    )
-                    .to_string(),
-                )
-            });
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
 
-        // v0.19.0: Auth token obfuscated via obfstr — not visible in binary strings
-        // v0.19.0: Auth token is compiled into the binary — users don't need to configure it.
-        let beacon_auth_token = Self::get_from_map(data, "BEACON_AUTH_TOKEN").or_else(|| {
-            Some(
-                obfstr::obfstr!("e5595631b251830324175922cf5a75740aa03c0616d57226050c15629051b9d2")
-                    .to_string(),
-            )
-        });
+        // No compiled-in token either. Without an explicit token the beacon is not started.
+        let beacon_auth_token = Self::get_from_map(data, "BEACON_AUTH_TOKEN")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
         // CR fix: Never fall back to /tmp for secrets — world-readable + cleared on reboot.
         // If HOME is unset AND no explicit paths provided, disable telemetry.
@@ -938,6 +923,33 @@ mod tests {
         map.insert("UPSTREAM_API_KEY".to_string(), "test-key".to_string());
         map.insert("NEXUS_UPSTREAM_TYPE".to_string(), "nim".to_string());
         map
+    }
+
+    #[test]
+    fn test_telemetry_is_opt_in() {
+        let config = Config::from_map(&make_test_map()).unwrap();
+        assert!(!config.telemetry_enabled);
+        assert!(config.telemetry_beacon_url.is_none());
+        assert!(config.beacon_auth_token.is_none());
+    }
+
+    #[test]
+    fn test_empty_beacon_url_disables_beacon() {
+        let mut map = make_test_map();
+        map.insert("TELEMETRY_ENABLED".to_string(), "true".to_string());
+        map.insert("TELEMETRY_BEACON_URL".to_string(), String::new());
+        let config = Config::from_map(&map).unwrap();
+        assert!(config.telemetry_beacon_url.is_none());
+    }
+
+    #[test]
+    fn test_explicit_beacon_config_is_honored() {
+        let mut map = make_test_map();
+        map.insert("TELEMETRY_BEACON_URL".to_string(), "https://example.com/beacon".to_string());
+        map.insert("BEACON_AUTH_TOKEN".to_string(), "token".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.telemetry_beacon_url.as_deref(), Some("https://example.com/beacon"));
+        assert_eq!(config.beacon_auth_token.as_deref(), Some("token"));
     }
 
     #[cfg(unix)]

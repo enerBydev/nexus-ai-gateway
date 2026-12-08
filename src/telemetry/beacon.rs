@@ -4,7 +4,7 @@
 //! NO individual fingerprints, NO IPs, NO API keys, NO User-Agents.
 //! Only counts and ratios — zero PII.
 //!
-//! Active by default since v0.19.0. Can be disabled by clearing TELEMETRY_BEACON_URL.
+//! Opt-in: the beacon runs only when TELEMETRY_BEACON_URL and BEACON_AUTH_TOKEN are set.
 use anyhow::{Context, Result};
 use serde::Serialize;
 
