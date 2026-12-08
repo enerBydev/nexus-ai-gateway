@@ -20,6 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.9] - 2026-12-08
+
+### Changed
+- Pin actions to commit shas
+
+### Fixed
+- Move state out of tmp and gate edit rescue
+
+### Security
+- Move state out of tmp and gate edit rescue
+
+---
+
 ## [0.28.8] - 2026-12-08
 
 ### Fixed
