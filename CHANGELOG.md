@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.8] - 2026-12-08
+
+### Fixed
+- Separate admin listener and add optional auth
+
+### Security
+- Separate admin listener and add optional auth
+
+---
+
 ## [0.28.7] - 2026-12-08
 
 ### Fixed
