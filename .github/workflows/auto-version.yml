@@ -14,6 +14,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   auto-version:
@@ -168,6 +170,32 @@ jobs:
         if: steps.version.outputs.new != ''
         run: cargo build --release
 
+      - name: Generate SBOM
+        if: steps.version.outputs.new != ''
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: target/release/nexus-ai-gateway
+          format: spdx-json
+          output-file: nexus-ai-gateway.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Install cosign
+        if: steps.version.outputs.new != ''
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Sign release binary (keyless)
+        if: steps.version.outputs.new != ''
+        run: |
+          cosign sign-blob --yes --bundle nexus-ai-gateway.bundle \
+            target/release/nexus-ai-gateway
+
+      - name: Attest build provenance
+        if: steps.version.outputs.new != ''
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: target/release/nexus-ai-gateway
+
       - name: Generate release notes
         id: notes
         if: steps.version.outputs.new != ''
@@ -190,6 +218,9 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "${{ steps.version.outputs.tag }}"
           body_path: ${{ steps.notes.outputs.body_path }}
-          files: target/release/nexus-ai-gateway
+          files: |
+            target/release/nexus-ai-gateway
+            nexus-ai-gateway.spdx.json
+            nexus-ai-gateway.bundle
           draft: false
           prerelease: false

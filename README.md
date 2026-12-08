@@ -405,6 +405,22 @@ Enable: `systemctl --user daemon-reload && systemctl --user enable --now nexus-a
 
 ---
 
+### Verifying a release
+
+Release assets include the binary, an SPDX SBOM and a Sigstore bundle. Build
+provenance is attested by GitHub Actions.
+
+```bash
+# Signature (keyless, GitHub OIDC)
+cosign verify-blob --bundle nexus-ai-gateway.bundle \
+  --certificate-identity-regexp 'https://github.com/enerBydev/nexus-ai-gateway/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  nexus-ai-gateway
+
+# Build provenance
+gh attestation verify nexus-ai-gateway --repo enerBydev/nexus-ai-gateway
+```
+
 ## License
 
 [MIT](LICENSE) © enerBydev
