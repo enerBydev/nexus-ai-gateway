@@ -103,8 +103,9 @@ ok "Service template: ${SERVICE_FILE}"
 info "Installing service..."
 
 # Kill any existing daemon mode process (avoid conflict)
-if [[ -f /tmp/nexus-ai-gateway.pid ]]; then
-    OLD_PID=$(cat /tmp/nexus-ai-gateway.pid 2>/dev/null)
+LEGACY_PID_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/nexus-ai-gateway/nexus-ai-gateway.pid"
+if [[ -f "$LEGACY_PID_FILE" ]]; then
+    OLD_PID=$(cat "$LEGACY_PID_FILE" 2>/dev/null)
     if kill -0 "${OLD_PID}" 2>/dev/null; then
         warn "Stopping old daemon (PID ${OLD_PID})..."
         kill "${OLD_PID}" 2>/dev/null || true
@@ -112,7 +113,7 @@ if [[ -f /tmp/nexus-ai-gateway.pid ]]; then
         kill -9 "${OLD_PID}" 2>/dev/null || true
         ok "Old daemon stopped"
     fi
-    rm -f /tmp/nexus-ai-gateway.pid
+    rm -f "$LEGACY_PID_FILE"
 fi
 
 # Create systemd user dir
@@ -202,7 +203,7 @@ echo "║    systemctl --user stop    ${SERVICE_NAME}  ║"
 echo "║    journalctl --user -u ${SERVICE_NAME} -f   ║"
 echo "║                                              ║"
 echo "║  Config: ~/.nexus-ai-gateway.env              ║"
-echo "║  Logs:   /tmp/nexus-ai-gateway.log            ║"
+echo "║  Logs:   ~/.local/state/nexus-ai-gateway/*.log ║"
 echo "║                                              ║"
 echo "║  Reload config (no restart needed):           ║"
 echo "║    systemctl --user reload ${SERVICE_NAME}   ║"

@@ -363,7 +363,9 @@ pub async fn proxy_handler(
     // before forwarding upstream — rewrites a unique fuzzy match on disk (guarded to
     // src/ within cwd) and turns the failing tool_result into success so the model
     // does not loop on an already-corrected file.
-    crate::proxy::edit_rescue::rescue_request_edits(&mut req).await;
+    if config.edit_rescue_enabled {
+        crate::proxy::edit_rescue::rescue_request_edits(&mut req).await;
+    }
 
     // Issue #35 F9: Pre-resolve upstream_name for conditional chat_template_kwargs
     let (_, upstream_name_pre) = transform::resolve_model_and_upstream(&req.model, true, &config);
@@ -624,6 +626,7 @@ mod validation_tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
         }
     }
 
@@ -884,6 +887,7 @@ mod context_window_tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
         }
     }
 
@@ -1142,6 +1146,15 @@ mod service_file_tests {
             !service_content.contains("ExecStartPre"),
             "Service file must NOT have ExecStartPre (can't be set when KillMode is process)"
         );
+        assert!(
+            !service_content.contains("/tmp/nexus-ai-gateway.log"),
+            "logs must not live in world-writable /tmp"
+        );
+        assert!(service_content.contains("StateDirectory=nexus-ai-gateway"));
+        assert!(service_content.contains("PrivateTmp=true"));
+        assert!(service_content.contains(
+            "ReadWritePaths=%h/.local/state/nexus-ai-gateway %h/.local/share/nexus-ai-gateway"
+        ));
     }
 }
 
@@ -1150,7 +1163,8 @@ mod logrotate_config_tests {
     #[test]
     fn test_logrotate_config_exists() {
         let logrotate_content = include_str!("../../scripts/logrotate-nexus.conf");
-        assert!(logrotate_content.contains("/tmp/nexus-ai-gateway.log"));
+        assert!(logrotate_content.contains("__LOG_PATH__"));
+        assert!(!logrotate_content.contains("/tmp/nexus-ai-gateway.log"));
         assert!(logrotate_content.contains("rotate 7"));
         assert!(logrotate_content.contains("copytruncate"));
         assert!(logrotate_content.contains("daily"));

@@ -49,6 +49,7 @@ mod tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
         }
     }
 

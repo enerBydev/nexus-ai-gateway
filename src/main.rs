@@ -7,6 +7,7 @@ mod config_cmd;
 mod error;
 mod health;
 mod models;
+mod paths;
 mod proxy;
 mod reasoning;
 mod scan;
@@ -99,10 +100,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(command) = cli.command {
         match command {
             Command::Stop { pid_file } => {
+                let pid_file = pid_file.unwrap_or_else(paths::pid_file);
                 stop_daemon(&pid_file)?;
                 return Ok(());
             }
             Command::Status { pid_file } => {
+                let pid_file = pid_file.unwrap_or_else(paths::pid_file);
                 check_status(&pid_file)?;
                 return Ok(());
             }
@@ -222,6 +225,26 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     // Issue #70: Log config source attribution (tracing must be initialized first)
     config.log_config_sources();
+
+    // SEC-12: state lives in XDG directories; never delete legacy files automatically.
+    if let Err(e) = paths::ensure_dir(&paths::state_dir()) {
+        tracing::warn!("Could not prepare state directory {}: {e}", paths::state_dir().display());
+    }
+    for legacy in [
+        "/tmp/nexus-ai-gateway.log",
+        "/tmp/nexus-ai-gateway.pid",
+        "/tmp/nexus-ai-gateway-scan.json",
+    ] {
+        if std::path::Path::new(legacy).exists() {
+            let new_path =
+                if legacy.ends_with(".log") { paths::log_file() } else { paths::state_dir() };
+            tracing::warn!(
+                "Legacy state at {}; new state lives in {}. Remove the old file after verifying the migration.",
+                legacy,
+                new_path.display()
+            );
+        }
+    }
 
     // SEC-09: pre-register configured ids so bounded metric labels keep them exact.
     for id in config
@@ -904,9 +927,7 @@ fn handle_scan(env: bool, launcher: bool, check: bool) -> anyhow::Result<()> {
 
     if check {
         // Just check for updates against saved state
-        let state_path = std::env::var("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(".nexus-ai-gateway-scan.json"))
-            .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/nexus-ai-gateway-scan.json"));
+        let state_path = paths::scan_snapshot();
 
         if let Some(old_scan) = watcher::CCWatcher::load_state(&state_path) {
             if old_scan.binary_sha256 == scan_result.binary_sha256 {

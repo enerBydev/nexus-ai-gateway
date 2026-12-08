@@ -27,10 +27,12 @@ SendSIGKILL=no
 # Environment: load from .env file
 EnvironmentFile=-%h/.nexus-ai-gateway.env
 
-# Logging — dual: journald (rotated) + file (use logrotate for rotation)
+# Logging — dual: journald (rotated) + file in the XDG state directory.
 SyslogIdentifier=nexus-ai-gateway
-StandardOutput=append:/tmp/nexus-ai-gateway.log
-StandardError=append:/tmp/nexus-ai-gateway.log
+StateDirectory=nexus-ai-gateway
+StateDirectoryMode=0700
+StandardOutput=append:%h/.local/state/nexus-ai-gateway/nexus-ai-gateway.log
+StandardError=append:%h/.local/state/nexus-ai-gateway/nexus-ai-gateway.log
 
 # Log rotation: install with
 #   sudo cp scripts/logrotate-nexus.conf /etc/logrotate.d/nexus-ai-gateway
@@ -40,7 +42,8 @@ StandardError=append:/tmp/nexus-ai-gateway.log
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/tmp %h/.local/share/nexus-ai-gateway
+PrivateTmp=true
+ReadWritePaths=%h/.local/state/nexus-ai-gateway %h/.local/share/nexus-ai-gateway
 
 # Network hardening (Issue #78)
 # Restrict socket families to IPv4/IPv6/Unix — blocks raw/packet/netlink sockets

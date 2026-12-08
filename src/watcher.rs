@@ -20,9 +20,7 @@ impl CCWatcher {
         initial_sha256: String,
         initial_scan: Option<CCScanResult>,
     ) -> Self {
-        let state_path = dirs_next_home()
-            .map(|h| h.join(".nexus-ai-gateway-scan.json"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/nexus-ai-gateway-scan.json"));
+        let state_path = crate::paths::scan_snapshot();
 
         CCWatcher { binary_path, last_sha256: initial_sha256, last_scan: initial_scan, state_path }
     }
@@ -125,8 +123,4 @@ impl CCWatcher {
     pub fn last_scan(&self) -> Option<&CCScanResult> {
         self.last_scan.as_ref()
     }
-}
-
-fn dirs_next_home() -> Option<PathBuf> {
-    std::env::var("HOME").ok().map(PathBuf::from)
 }
