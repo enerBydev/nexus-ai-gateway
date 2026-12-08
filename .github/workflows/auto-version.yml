@@ -170,11 +170,17 @@ jobs:
         if: steps.version.outputs.new != ''
         run: cargo build --release
 
+      - name: Stage binary for SBOM
+        if: steps.version.outputs.new != ''
+        run: |
+          mkdir -p sbom-input
+          cp target/release/nexus-ai-gateway sbom-input/
+
       - name: Generate SBOM
         if: steps.version.outputs.new != ''
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
-          path: target/release/nexus-ai-gateway
+          path: sbom-input
           format: spdx-json
           output-file: nexus-ai-gateway.spdx.json
           upload-artifact: false
