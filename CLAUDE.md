@@ -179,7 +179,7 @@ These behaviors are intentional and should not be changed:
 | `FALLBACK_MODELS` | (none) | Comma-separated, priority-ordered upstream model ids (Issue #67). When the primary model fails with a non-transient signal — 5xx, model-not-found/EOL (404/410), or a first-byte stall — NEXUS swaps to the next model here (same upstream) instead of giving up, so one dead model can't take down every session mapped to it. Max 2 fallbacks; **not** triggered on 429 (rate limit, retried) or 401/403 (auth) |
 | `MAX_QUEUE_DEPTH` | `20` | Max requests allowed to wait for a model's semaphore permit (Issue #59). Exceeding it rejects immediately with 503 (`x-ratelimit-*` headers + a queue-depth-scaled `retry-after`) instead of waiting the full `PERMIT_TIMEOUT_SECS` behind a backlog that was never going to drain — a thundering-herd guard for high subagent fan-out |
 | `CHUNK_TIMEOUT_SECS` | `120` | Inter-chunk (between-SSE-event) timeout for streaming. If the upstream sends no event for this long the stream is closed with an error. Enforced by the streaming select-loop (keep-alives are still emitted to CC meanwhile) |
-| `THINKING_MODEL_CHUNK_TIMEOUT_SECS` | `300` | Longer inter-chunk timeout for "thinking" models (Issue #79). Heavy reasoners (glm-5, deepseek-r1, qwq, o1/o3) go fully SILENT during reasoning — NIM emits no SSE at all — so the normal 120s would cut them off mid-thought and waste the whole (60K+ token) request on a retry. `is_thinking_model()` detects them by substring; the client `read_timeout` backstop is raised to `max(CHUNK_TIMEOUT_SECS, this)` so the per-model streaming timeout is the real limit |
+| `THINKING_MODEL_CHUNK_TIMEOUT_SECS` | `300` | Longer inter-chunk timeout for "thinking" models (Issue #79). Heavy reasoners (glm-5, deepseek-r1, qwq, o1/o3) go fully SILENT during reasoning — NIM emits no SSE at all — so the normal 120s would cut them off mid-thought and waste the whole (60K+ token) request on a retry. `is_thinking_model()` resolves an exact per-model capability registry (no substring matching; unlisted models get the explicit non-thinking default); the client `read_timeout` backstop is raised to `max(CHUNK_TIMEOUT_SECS, this)` so the per-model streaming timeout is the real limit |
 | `TELEMETRY_ENABLED` | `true` | Master switch — set `false` to disable all telemetry |
 | `TELEMETRY_BEACON_URL` | `https://nexus-beacon-receiver.enerby212.workers.dev/v1/beacon` | Beacon endpoint URL. Set to empty string to disable beacon only |
 | `BEACON_AUTH_TOKEN` | (compiled in) | Auth token for beacon endpoint. Override via env var if needed |
@@ -220,7 +220,7 @@ Hooks are in `scripts/hooks/` (portable, not in `.git/hooks/`):
 - **pre-commit**: `cargo fmt --check`
 - **commit-msg**: Conventional commits format validation
 - **pre-push**: Version sync + `cargo test` + `cargo clippy` + `cargo audit` (main branch only)
-- **post-merge**: Auto-rebuild + install + restart systemd service (main branch only, version change detected)
+- **post-merge**: Notice only (main branch) — never builds, installs or restarts; deploy explicitly with `task service-install` or `./scripts/deploy.sh`
 
 Setup: `task setup-hooks` or `bash scripts/setup-hooks.sh`
 

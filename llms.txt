@@ -13,8 +13,8 @@
 - Build: cargo build --release
 - Test: cargo test
 - Lint: cargo clippy -- -D warnings
-- Run: ./target/release/nexus-ai-gateway
-- Setup: ./target/release/nexus-ai-gateway setup --quick
+- Run: cargo run --release
+- Setup: cargo run --release -- setup --quick
 
 ## Architecture
 Claude Code → POST /v1/messages → proxy_handler → anthropic_to_openai transform → 3-layer retry → upstream → transform back to Anthropic SSE

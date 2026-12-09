@@ -7,14 +7,15 @@
 # all bypass local git hooks, leaving local repo desynchronized.
 #
 # This daemon proactively monitors origin/main and auto-pulls
-# when remote is ahead, then triggers post-merge hook for rebuild.
+# when remote is ahead. It NEVER builds, installs or restarts the
+# service: deployment is an explicit command (`task service-install`).
 #
 # Subcommands: watch, sync, install, uninstall, status, log
 #
 # Architecture: 3-layer autonomous sync
-#   Layer 1: This daemon (proactive, covers ALL scenarios)
+#   Layer 1: This daemon (proactive pulls, covers ALL scenarios)
 #   Layer 2: Pre-push auto-sync (reactive, faster for push scenario)
-#   Layer 3: Post-merge hook (reactive, handles rebuild)
+#   Layer 3: Post-merge hook (reactive, notice-only)
 #
 # Issue: https://github.com/enerBydev/nexus-ai-gateway/issues/85
 # ═══════════════════════════════════════════════════════════════
@@ -33,7 +34,6 @@ SERVICE_NAME="nexus-git-sync"
 POLL_INTERVAL=60         # seconds between fetch checks
 MAX_PULL_RETRIES=3       # retries if pull fails (lock contention)
 RETRY_DELAY=5            # seconds between pull retries
-POST_MERGE_HOOK="scripts/hooks/post-merge"
 BRANCH="main"
 REMOTE="origin"
 
@@ -68,7 +68,7 @@ log() {
 # ───────────────────────────────────────────────────────────────
 # Core sync logic: do_sync()
 #
-# Performs: git pull --ff-only → trigger post-merge hook
+# Performs: git pull --ff-only (pull only — never deploys)
 # Returns:  0 on success, 1 on failure
 # ───────────────────────────────────────────────────────────────
 
@@ -93,15 +93,8 @@ do_sync() {
         return 1
     fi
 
-    # Trigger post-merge hook for rebuild + deploy
-    if [ -x "$POST_MERGE_HOOK" ]; then
-        log INFO "Triggering post-merge hook for rebuild..."
-        # Run in background — post-merge hook does cargo build which takes minutes
-        ( "$POST_MERGE_HOOK" ) &
-        log INFO "Post-merge hook launched in background (PID: $!)"
-    else
-        log WARN "Post-merge hook not found or not executable: $POST_MERGE_HOOK"
-    fi
+    # Pull only: never build, install or restart from here. Deployment is explicit.
+    log INFO "Pull-only sync done. To deploy: task service-install"
 
     return 0
 }
@@ -110,7 +103,7 @@ do_sync() {
 # cmd_watch() — Daemon loop (Layer 1)
 #
 # Polls git fetch every POLL_INTERVAL seconds.
-# If origin/main is ahead of local HEAD, pulls and triggers post-merge.
+# If origin/main is ahead of local HEAD, pulls (and nothing else).
 # ───────────────────────────────────────────────────────────────
 
 cmd_watch() {
@@ -120,7 +113,7 @@ cmd_watch() {
     log INFO "Repository: $REPO_DIR"
     log INFO "Branch: $BRANCH | Remote: $REMOTE"
     log INFO "Poll interval: ${POLL_INTERVAL}s"
-    log INFO "Post-merge hook: $POST_MERGE_HOOK"
+    log INFO "Mode: pull only (deploy explicitly: task service-install)"
     log INFO "════════════════════════════"
 
     # Flush pending sync on startup (catches changes while daemon was down)
@@ -412,9 +405,12 @@ and dependabot auto-merges bypass local git hooks, leaving the
 local repository behind remote with no automatic correction.
 
 This is Layer 1 of the 3-layer autonomous sync system:
-  Layer 1: This daemon (proactive, polls every ${POLL_INTERVAL}s)
+  Layer 1: This daemon (proactive pulls, polls every ${POLL_INTERVAL}s)
   Layer 2: Pre-push auto-sync (reactive, 6x60s retries)
-  Layer 3: Post-merge hook (reactive, rebuild + deploy)
+  Layer 3: Post-merge hook (reactive, notice-only)
+
+This daemon only PULLS. It never builds, installs or restarts the service.
+Deploy explicitly with: task service-install
 
 Usage:
   $0 <command>

@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, UpstreamType};
 use crate::error::{ProxyError, ProxyResult};
 use crate::models::{anthropic, openai};
 use serde_json::{json, Value};
@@ -10,6 +10,86 @@ pub struct TransformResult {
     pub request: openai::OpenAIRequest,
     /// Which upstream to route to
     pub upstream_name: String,
+}
+
+/// COR-14: which Anthropic-native request knobs a given upstream dialect accepts.
+/// A knob is forwarded only when the target supports it; otherwise it is dropped
+/// with a diagnostic instead of being silently lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DialectCapabilities {
+    /// `cache_control` markers on system/content/tool-result blocks (prompt caching).
+    pub cache_control: bool,
+    /// `top_k` sampling cutoff.
+    pub top_k: bool,
+    /// Request `metadata` (client identifiers).
+    pub metadata: bool,
+    /// `context_management` (context editing / tool-result clearing).
+    pub context_management: bool,
+}
+
+/// COR-14: explicit per-dialect support matrix. Conservative by design: a field is
+/// only forwarded where the upstream is documented to accept it.
+pub(crate) fn dialect_capabilities(upstream: UpstreamType) -> DialectCapabilities {
+    match upstream {
+        // Anthropic Messages API: all four are native fields.
+        UpstreamType::Anthropic => DialectCapabilities {
+            cache_control: true,
+            top_k: true,
+            metadata: true,
+            context_management: true,
+        },
+        // NIM / vLLM: accepts top_k sampling. No Anthropic cache markers, no
+        // metadata passthrough, no context management.
+        UpstreamType::NIM => DialectCapabilities {
+            cache_control: false,
+            top_k: true,
+            metadata: false,
+            context_management: false,
+        },
+        // OpenAI Chat Completions: no top_k, no cache markers, no metadata field on
+        // this endpoint, no Anthropic context management.
+        UpstreamType::OpenAI => DialectCapabilities {
+            cache_control: false,
+            top_k: false,
+            metadata: false,
+            context_management: false,
+        },
+        // OpenRouter: forwards top_k to the routed provider; the rest is not part of
+        // its request schema.
+        UpstreamType::OpenRouter => DialectCapabilities {
+            cache_control: false,
+            top_k: true,
+            metadata: false,
+            context_management: false,
+        },
+    }
+}
+
+/// COR-14: value-free diagnostic text for a knob the dialect cannot accept. It takes
+/// only the field NAME, so metadata values cannot leak into logs by construction.
+fn discard_diagnostic_message(field: &str, upstream: UpstreamType) -> String {
+    format!("{field} discarded: {upstream} upstream does not accept it")
+}
+
+fn discard_diagnostic(field: &str, upstream: UpstreamType) {
+    tracing::debug!(target: "nexus::dialect", "{}", discard_diagnostic_message(field, upstream));
+}
+
+/// COR-14: keep a cache_control marker only when the dialect supports Anthropic
+/// prompt-cache breakpoints; otherwise drop it with a diagnostic (never the value).
+fn resolve_cache_control(
+    cache_control: Option<Value>,
+    dialect: DialectCapabilities,
+    upstream: UpstreamType,
+) -> Option<Value> {
+    match cache_control {
+        Some(cc) if dialect.cache_control => Some(cc),
+        Some(_) => {
+            discard_diagnostic("cache_control", upstream);
+            None
+        }
+        None => None,
+    }
 }
 
 /// Resolve model name and upstream from model map or config defaults
@@ -163,6 +243,38 @@ pub fn anthropic_to_openai(
         req.max_tokens,
     );
 
+    // COR-14: the dialect belongs to the upstream that will actually serve the request
+    // (after model-map resolution), not to the pre-resolved name. Forward each
+    // Anthropic-native knob only when that dialect accepts it; otherwise drop it with a
+    // value-free diagnostic rather than losing it silently.
+    let dialect_upstream = config.get_upstream_type(&resolved_upstream);
+    let dialect = dialect_capabilities(dialect_upstream);
+
+    let top_k = if dialect.top_k {
+        req.top_k
+    } else {
+        if req.top_k.is_some() {
+            discard_diagnostic("top_k", dialect_upstream);
+        }
+        None
+    };
+    let metadata = if dialect.metadata {
+        req.metadata.clone()
+    } else {
+        if req.metadata.is_some() {
+            discard_diagnostic("metadata", dialect_upstream);
+        }
+        None
+    };
+    let context_management = if dialect.context_management {
+        req.extra.get("context_management").cloned()
+    } else {
+        if req.extra.get("context_management").is_some() {
+            discard_diagnostic("context_management", dialect_upstream);
+        }
+        None
+    };
+
     // Convert messages
     let mut openai_messages = Vec::new();
 
@@ -170,18 +282,18 @@ pub fn anthropic_to_openai(
     // NOTE: Some NIM models (e.g. Qwen3.5) only accept ONE system message.
     // CC sends system as array of blocks -> we consolidate into a single message.
     if let Some(system) = req.system {
+        // Multiple system blocks collapse into one string message: keep the LAST
+        // cache breakpoint (it covers the whole consolidated prefix).
+        let mut system_cache_control = None;
         let system_text = match system {
             anthropic::SystemPrompt::Single(text) => text,
             anthropic::SystemPrompt::Multiple(messages) => messages
                 .into_iter()
                 .map(|m| {
-                    if let Some(ref cc) = m.cache_control {
-                        tracing::debug!(
-                            target: "nexus::cache",
-                            "cache_control in system prompt block (len={}): {:?}",
-                            m.text.len(),
-                            cc
-                        );
+                    if let Some(cc) =
+                        resolve_cache_control(m.cache_control, dialect, dialect_upstream)
+                    {
+                        system_cache_control = Some(cc);
                     }
                     m.text
                 })
@@ -194,12 +306,13 @@ pub fn anthropic_to_openai(
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            cache_control: system_cache_control,
         });
     }
 
     // Convert user/assistant messages
     for msg in req.messages {
-        let converted = convert_message(msg)?;
+        let converted = convert_message(msg, dialect, dialect_upstream)?;
         openai_messages.extend(converted);
     }
 
@@ -212,8 +325,8 @@ pub fn anthropic_to_openai(
             None
         } else {
             // Determine the tool format based on upstream type
-            let tool_format = match config.get_upstream_type(&resolved_upstream) {
-                crate::config::UpstreamType::Anthropic => openai::ToolFormat::Anthropic,
+            let tool_format = match dialect_upstream {
+                UpstreamType::Anthropic => openai::ToolFormat::Anthropic,
                 _ => openai::ToolFormat::OpenAI,
             };
 
@@ -320,13 +433,22 @@ pub fn anthropic_to_openai(
             // OpenAI response_format so NIM upstreams enforce it instead of returning
             // free-form prose (which made CC's headless verdict fail with "Execution error").
             response_format: structured_output_to_response_format(&req.extra),
+            // COR-14: gated above by dialect capability.
+            top_k,
+            metadata,
+            context_management,
         },
         upstream_name: resolved_upstream,
     })
 }
 
-/// Convert a single Anthropic message to one or more OpenAI messages
-fn convert_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Message>> {
+/// Convert a single Anthropic message to one or more OpenAI messages.
+/// COR-14: `dialect` decides whether Anthropic-only markers (`cache_control`) survive.
+fn convert_message(
+    msg: anthropic::Message,
+    dialect: DialectCapabilities,
+    upstream: UpstreamType,
+) -> ProxyResult<Vec<openai::Message>> {
     let mut result = Vec::new();
 
     match msg.content {
@@ -337,22 +459,21 @@ fn convert_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Message>>
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                cache_control: None,
             });
         }
         anthropic::MessageContent::Blocks(blocks) => {
             let mut current_content_parts = Vec::new();
             let mut tool_calls = Vec::new();
+            // A message-level marker is the closest representable location once blocks
+            // collapse into one OpenAI message; keep the last breakpoint seen.
+            let mut message_cache_control = None;
 
             for block in blocks {
                 match block {
                     anthropic::ContentBlock::Text { text, cache_control } => {
-                        if let Some(ref cc) = cache_control {
-                            tracing::debug!(
-                                target: "nexus::cache",
-                                "cache_control in content block (len={}): {:?}",
-                                text.len(),
-                                cc
-                            );
+                        if let Some(cc) = resolve_cache_control(cache_control, dialect, upstream) {
+                            message_cache_control = Some(cc);
                         }
                         current_content_parts.push(openai::ContentPart::Text { text });
                     }
@@ -375,22 +496,20 @@ fn convert_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Message>>
                         });
                     }
                     anthropic::ContentBlock::ToolResult { tool_use_id, content, .. } => {
+                        let mut tool_result_cache_control = None;
                         let text_content = match content {
                             anthropic::ToolResultContent::Text(s) => s,
                             anthropic::ToolResultContent::Blocks(blocks) => blocks
                                 .into_iter()
                                 .filter_map(|b| match b {
                                     anthropic::ContentBlock::Text { text, cache_control } => {
-                                if let Some(ref cc) = cache_control {
-                                    tracing::debug!(
-                                        target: "nexus::cache",
-                                        "cache_control in ToolResult content block (len={}): {:?}",
-                                        text.len(),
-                                        cc
-                                    );
-                                }
-                                Some(text)
-                            }
+                                        if let Some(cc) =
+                                            resolve_cache_control(cache_control, dialect, upstream)
+                                        {
+                                            tool_result_cache_control = Some(cc);
+                                        }
+                                        Some(text)
+                                    }
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
@@ -403,6 +522,7 @@ fn convert_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Message>>
                             tool_calls: None,
                             tool_call_id: Some(crate::tool_id::sanitize_tool_id(&tool_use_id, 0)),
                             name: None,
+                            cache_control: tool_result_cache_control,
                         });
                     }
                     anthropic::ContentBlock::Thinking { thinking, signature } => {
@@ -460,6 +580,7 @@ fn convert_message(msg: anthropic::Message) -> ProxyResult<Vec<openai::Message>>
                     tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
                     tool_call_id: None,
                     name: None,
+                    cache_control: message_cache_control,
                 });
             }
         }
@@ -570,8 +691,24 @@ pub fn openai_to_anthropic(
     // Add tool calls if present
     if let Some(tool_calls) = &choice.message.tool_calls {
         for (i, tool_call) in tool_calls.iter().enumerate() {
-            let input: Value =
-                serde_json::from_str(&tool_call.function.arguments).unwrap_or_else(|_| json!({}));
+            // COR-19: never coerce invalid arguments to `{}` — that hands CC a tool_use
+            // with empty input and can execute the wrong tool call. The one well-defined
+            // exception is an EMPTY string, which OpenAI-style upstreams emit for tools
+            // that take no parameters.
+            let raw_args = &tool_call.function.arguments;
+            let input: Value = if raw_args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(raw_args).map_err(|e| {
+                    ProxyError::Transform(format!(
+                        "Tool call '{}' (id '{}') returned invalid JSON arguments: {} (raw: {})",
+                        tool_call.function.name,
+                        tool_call.id,
+                        e,
+                        crate::str_utils::safe_truncate(raw_args, 200)
+                    ))
+                })?
+            };
 
             content.push(anthropic::ResponseContent::ToolUse {
                 content_type: "tool_use".to_string(),
@@ -587,20 +724,11 @@ pub fn openai_to_anthropic(
     let has_tool_calls =
         choice.message.tool_calls.as_ref().map(|tc| !tc.is_empty()).unwrap_or(false);
 
-    let stop_reason = if has_tool_calls {
-        Some("tool_use".to_string())
-    } else {
-        choice
-            .finish_reason
-            .as_ref()
-            .map(|r| match r.as_str() {
-                "tool_calls" => "end_turn",
-                "stop" => "end_turn",
-                "length" => "max_tokens",
-                _ => "end_turn",
-            })
-            .map(String::from)
-    };
+    // COR-19: single source of truth for the mapping (also used by the streaming path).
+    // `finish_reason=length` wins over tool calls: the turn was truncated, so CC must
+    // see `max_tokens` (and continue/compact) instead of treating the partial tool
+    // call as a complete `tool_use` turn.
+    let stop_reason = map_stop_reason(choice.finish_reason.as_deref(), has_tool_calls);
 
     Ok(anthropic::AnthropicResponse {
         id: resp.id,
@@ -671,7 +799,15 @@ pub fn openai_to_anthropic(
 
 /// Map OpenAI finish reason to Anthropic stop reason
 /// Phase 5: Added has_tool_calls parameter for tool detection
+///
+/// COR-19: priority is explicit. A truncated turn (`length`) is reported as
+/// `max_tokens` even when the model managed to emit a tool call before running out of
+/// budget: the arguments may be incomplete, so telling CC `tool_use` would make it
+/// execute a half-written call. Otherwise any tool call means `tool_use`.
 pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> Option<String> {
+    if finish_reason == Some("length") {
+        return Some("max_tokens".to_string());
+    }
     if has_tool_calls {
         return Some("tool_use".to_string());
     }
@@ -679,7 +815,6 @@ pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> Opt
         match r {
             "tool_calls" => "end_turn",
             "stop" => "end_turn",
-            "length" => "max_tokens",
             _ => "end_turn",
         }
         .to_string()

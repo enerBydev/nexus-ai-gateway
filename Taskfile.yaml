@@ -3,7 +3,12 @@ version: '3'
 vars:
   BINARY_NAME: nexus-ai-gateway
   INSTALL_DIR: '{{.HOME}}/.cargo/bin'
-  BUILD_DIR: target/release
+  # Ask cargo where it really builds: honours CARGO_TARGET_DIR and
+  # [build] target-dir from .cargo/config.toml. Hardcoding target/release
+  # silently breaks on any machine that redirects the target dir.
+  TARGET_DIR:
+    sh: bash scripts/cargo-target-dir.sh
+  BUILD_DIR: '{{.TARGET_DIR}}/release'
 
 tasks:
   default:
@@ -14,7 +19,7 @@ tasks:
   build:
     desc: Build release binary
     cmds:
-      - cargo build --release
+      - cargo build --release --locked
     sources:
       - src/**/*.rs
       - Cargo.toml
@@ -25,7 +30,7 @@ tasks:
   build-dev:
     desc: Build debug binary
     cmds:
-      - cargo build
+      - cargo build --locked
 
   install:
     desc: Build and install to ~/.cargo/bin
@@ -51,7 +56,7 @@ tasks:
         LOCAL_MD5=$(md5sum {{.HOME}}/.local/bin/{{.BINARY_NAME}} | awk '{print $1}')
         echo ""
         echo "md5sum verification:"
-        echo "  target/release/{{.BINARY_NAME}}  ${SOURCE_MD5}"
+        echo "  {{.BUILD_DIR}}/{{.BINARY_NAME}}  ${SOURCE_MD5}"
         echo "  ~/.cargo/bin/{{.BINARY_NAME}}    ${CARGO_MD5}"
         echo "  ~/.local/bin/{{.BINARY_NAME}}    ${LOCAL_MD5}"
         echo ""
@@ -82,7 +87,7 @@ tasks:
     desc: Run release build
     deps: [build]
     cmds:
-      - ./{{.BUILD_DIR}}/{{.BINARY_NAME}}
+      - '{{.BUILD_DIR}}/{{.BINARY_NAME}}'
 
   test:
     desc: Run all tests
@@ -135,10 +140,8 @@ tasks:
         # this check looking at a path that does not exist. The old ci.yml hardcoded
         # `./target/release/` too -- so this verification only ever worked on a runner, which
         # is exactly the "passes in CI, fails locally" split a single entry point exists to
-        # remove. Asking cargo instead of assuming costs one line.
-        dir="$CARGO_TARGET_DIR"
-        if [ -z "$dir" ]; then dir="target"; fi
-        built=$("$dir/release/{{.BINARY_NAME}}" --version | awk '{print $2}')
+        # remove. TARGET_DIR comes from `cargo metadata`, so it agrees with the build.
+        built=$("{{.TARGET_DIR}}/release/{{.BINARY_NAME}}" --version | awk '{print $2}')
         expected=$(tr -d '[:space:]' < VERSION)
         if [ "$built" != "$expected" ]; then
           echo "binary version ($built) != VERSION file ($expected)" >&2
@@ -255,7 +258,7 @@ tasks:
           echo "Or local: export UPSTREAM_BASE_URL=http://localhost:11434"
           exit 1
         fi
-        ./{{.BUILD_DIR}}/{{.BINARY_NAME}}
+        '{{.BUILD_DIR}}/{{.BINARY_NAME}}'
 
   help:
     desc: Show help information

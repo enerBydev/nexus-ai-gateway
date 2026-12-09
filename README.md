@@ -28,7 +28,8 @@ cargo build --release
 
 ```bash
 # Interactive setup wizard (fastest path to working)
-./target/release/nexus-ai-gateway setup --quick
+# `cargo run` finds the binary wherever Cargo actually put it (CARGO_TARGET_DIR, etc.)
+cargo run --release -- setup --quick
 ```
 
 > **Note**: The wizard validates your API key, scans the Claude Code binary for model IDs, and writes `~/.nexus-ai-gateway.env` with sensible defaults.
@@ -37,10 +38,10 @@ cargo build --release
 
 ```bash
 # Foreground mode
-./target/release/nexus-ai-gateway
+cargo run --release
 
 # Or daemon mode
-./target/release/nexus-ai-gateway --daemon
+cargo run --release -- --daemon
 ```
 
 ### Point Claude Code at the Proxy
@@ -361,11 +362,25 @@ cargo audit
 
 ## Deployment
 
+Deployment is **explicit**. Pulling (manually or through the `nexus-git-sync`
+daemon) never rebuilds, installs or restarts anything: the `post-merge` hook
+only prints a notice when the checkout is ahead of the installed binary.
+
+### Deploy a new build
+
+```bash
+# Build + install the binary, then (re)install and restart the user service
+task service-install
+
+# Or the checked deploy: pull + build + install + restart + health check
+./scripts/deploy.sh
+```
+
 ### systemd Service
 
 ```bash
-# Install user service
-./scripts/install-service.sh
+# Install/update the user service from the current build
+task service-install
 
 # Manage
 systemctl --user start nexus-ai-gateway
@@ -373,11 +388,15 @@ systemctl --user status nexus-ai-gateway
 journalctl --user -u nexus-ai-gateway -f
 ```
 
-### Deploy Script
+### Git sync daemon (pulls only)
+
+`task git-sync-install` installs a user service that polls `origin/main` every
+60 seconds and fast-forward pulls. It does **not** deploy:
 
 ```bash
-# Full deploy with build + service install
-./scripts/deploy.sh
+task git-sync-install
+task git-sync-status
+task git-sync-log
 ```
 
 <details>

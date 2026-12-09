@@ -136,7 +136,7 @@ if [ "$MODE" = "--apply" ]; then
     
     echo ""
     echo "🔨 Rebuilding binary with new version..."
-    cargo install --path . --force 2>&1 | tail -3
+    cargo install --path . --force --locked 2>&1 | tail -3
     
     echo ""
     INSTALLED_VERSION=$(nexus-ai-gateway --version 2>/dev/null | awk '{print $2}')

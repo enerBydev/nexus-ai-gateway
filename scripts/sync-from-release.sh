@@ -3,12 +3,10 @@
 #
 # Why this exists
 # ---------------
-# The post-merge git hook only rebuilds+installs when (a) you are ON the main branch
-# AND (b) a `git pull` brings a version change. The CI auto-version job bumps VERSION
-# in a separate "[skip ci]" commit AFTER the feature merge, so that bump is frequently
-# fetched while you are on a feature branch (or via a plain `git fetch`) — the hook
-# never fires and the installed binary lags the published Release (e.g. prod 0.21.0 vs
-# Release 0.21.1).
+# The post-merge git hook is notice-only (it never deploys), so nothing reconciles
+# the installed binary automatically. The CI auto-version job bumps VERSION in a
+# separate "[skip ci]" commit AFTER the feature merge, so the installed binary can
+# lag the published Release (e.g. prod 0.21.0 vs Release 0.21.1).
 #
 # This script reconciles the installed binary to the latest Release, independent of the
 # current branch, idempotently. It PREFERS the CI-built Release asset, but that asset is
@@ -131,13 +129,14 @@ fi
 # Fallback: build locally against this host's glibc.
 if [ -z "$STAGED" ]; then
   echo ""
-  echo "🔨 Falling back to local build (cargo build --release)…"
+  echo "🔨 Falling back to local build (cargo build --release --locked)…"
   REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  if ! (cd "$REPO_DIR" && cargo build --release); then
+  if ! (cd "$REPO_DIR" && cargo build --release --locked); then
     echo "❌ Local build failed — prod NOT changed." >&2
     exit 1
   fi
-  BUILT="$REPO_DIR/target/release/$BINARY_NAME"
+  TARGET_DIR="$(bash "$REPO_DIR/scripts/cargo-target-dir.sh")"
+  BUILT="$TARGET_DIR/release/$BINARY_NAME"
   BUILT_VER="$("$BUILT" --version 2>/dev/null | awk '{print $2}')"
   if [ "$BUILT_VER" != "$LATEST_VER" ]; then
     echo "❌ Built v${BUILT_VER:-<none>} != latest v$LATEST_VER — your checkout is behind." >&2

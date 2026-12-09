@@ -128,7 +128,7 @@ pub(crate) async fn handle_streaming(
         nim_model_name
     );
 
-    let response = resilient_send_raw(
+    let (response, cb_generation) = resilient_send_raw(
         &client,
         &config,
         &mut mutable_req,
@@ -137,6 +137,9 @@ pub(crate) async fn handle_streaming(
         &client_headers,
     )
     .await?;
+    // COR-20: the model that actually served (fallback may have swapped it) owns the
+    // breaker outcome, recorded when the stream completes rather than on headers.
+    let cb_model = mutable_req.model.clone();
 
     let effective_effort = mutable_req.reasoning_effort.clone();
     let stream = response.bytes_stream();
@@ -155,6 +158,8 @@ pub(crate) async fn handle_streaming(
         context_limit,
         cc_context_window, // Issue #28: resolved dynamically
         _circuit_breaker,
+        cb_model,
+        cb_generation,
         shutdown_token,
         config.clone(),
     );
@@ -186,6 +191,44 @@ pub(crate) async fn handle_streaming(
     Ok((headers, Body::from_stream(sse_stream)).into_response())
 }
 
+/// COR-20: charge the per-model circuit breaker with the STREAM's outcome. Success is
+/// recorded only when the stream terminates without a failure, so a body that breaks
+/// mid-stream is not counted as a healthy upstream. The breaker ignores stale
+/// generations on its own.
+async fn record_stream_breaker_outcome(
+    circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
+    model: &str,
+    generation: u32,
+    failed: bool,
+) {
+    let cb = circuit_breaker.get(model).await;
+    if failed {
+        cb.record_failure(generation).await;
+    } else {
+        cb.record_success(generation).await;
+    }
+}
+
+/// COR-20: keep a per-model permit alive exactly as long as the wrapped stream.
+/// Extracted so the lifetime invariant is testable without a full request: the permit
+/// is released when the stream ends, errors, or is dropped by the client — never early.
+fn hold_permit_for_stream<S>(
+    stream: S,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> impl Stream<Item = S::Item> + Send
+where
+    S: Stream + Send + 'static,
+    S::Item: Send,
+{
+    async_stream::stream! {
+        let _permit = permit;
+        tokio::pin!(stream);
+        while let Some(item) = stream.next().await {
+            yield item;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(unused_assignments)]
 pub(crate) fn create_sse_stream(
@@ -201,11 +244,21 @@ pub(crate) fn create_sse_stream(
     context_limit: u32,
     cc_context_window: u32, // Issue #28: resolved dynamically
     _circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
+    // COR-20: the model that served this stream and the generation it was admitted
+    // under; the breaker outcome is recorded when the stream terminates.
+    cb_model: String,
+    cb_generation: u32,
     shutdown_token: CancellationToken,
     // Issue #64/#65 (Solution A): config for the streaming WebFetch interceptor, which
     // delegates to web_fetch::execute_fetch() (validated, UTF-8-safe, pinned client).
     config: Arc<Config>,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    // COR-20: own the registry handle so the stream does not borrow the caller's
+    // reference (the SSE generator outlives the request future that created it).
+    let circuit_breaker = _circuit_breaker.clone();
+    // COR-20: tie the per-model permit to the upstream stream's lifetime instead of
+    // releasing it as soon as tokens flow (which defeated the concurrency cap).
+    let stream = hold_permit_for_stream(stream, _permit);
     // Issue #76: stream-lifetime timer for nexus_upstream_duration_seconds (stream start to
     // message_stop).
     let start_time = std::time::Instant::now();
@@ -218,10 +271,11 @@ pub(crate) fn create_sse_stream(
         let cc_ctx = cc_context_window;
         let upstream_ctx = context_limit;
 
-        let mut permit_opt: Option<tokio::sync::OwnedSemaphorePermit> = Some(_permit);
-
         let mut sse = crate::proxy::sse::SseParser::new(MAX_SSE_BUFFER);
         let mut finalized = false;
+        // COR-20: did this stream break (error / timeout / overflow)? Drives the
+        // circuit-breaker outcome recorded at the end.
+        let mut stream_failed = false;
         let mut message_id = None;
         let mut current_model = None;
         let mut content_index = 0;
@@ -297,18 +351,19 @@ pub(crate) fn create_sse_stream(
                                     }
                                 });
                                 yield Ok(Bytes::from(format!("event: error\ndata: {}\n\n", serde_json::to_string(&error_event).unwrap_or_default())));
-                                if has_sent_message_start {
-                                    // Close any open content blocks
-                                    if current_block_type.is_some() {
-                                        let stop_block = json!({"type": "content_block_stop", "index": content_index});
-                                        yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n", serde_json::to_string(&stop_block).unwrap_or_default())));
+                                    if has_sent_message_start {
+                                        // Close any open content blocks
+                                        if current_block_type.is_some() {
+                                            let stop_block = json!({"type": "content_block_stop", "index": content_index});
+                                            yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n", serde_json::to_string(&stop_block).unwrap_or_default())));
+                                        }
+                                        // Emit message_stop to cleanly terminate the stream
+                                        let stop_event = json!({"type": "message_stop"});
+                                        yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
                                     }
-                                    // Emit message_stop to cleanly terminate the stream
-                                    let stop_event = json!({"type": "message_stop"});
-                                    yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
-                                }
-                                finalized = true;
-                                break;
+                                    stream_failed = true;
+                                    finalized = true;
+                                    break;
                             }
                             continue; // ← Keep listening, don't break
                         }
@@ -374,6 +429,7 @@ pub(crate) fn create_sse_stream(
                             yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n",
                                 serde_json::to_string(&stop_event).unwrap_or_default())));
                         }
+                        stream_failed = true;
                         finalized = true;
                         break;
                     }
@@ -544,14 +600,6 @@ pub(crate) fn create_sse_stream(
                                             .map(|d| d.cached_tokens)
                                             .unwrap_or(0);
 
-                                        // S7: Release semaphore permit early once stream has output tokens
-                                        if accumulated_output_tokens > 0 {
-                                            if let Some(p) = permit_opt.take() {
-                                                drop(p);
-                                                tracing::debug!("🔓 Semaphore permit released — stream has output tokens");
-                                            }
-                                        }
-
                                         // FIX 2: Check if context is nearly full AFTER successful retry.
                                         // When Fixable retry succeeds (reducing max_tokens), the request
                                         // completes but context keeps growing. If scaled tokens exceed the
@@ -628,15 +676,6 @@ pub(crate) fn create_sse_stream(
                                             yield Ok(Bytes::from(sse_data));
                                             has_sent_message_start = true;
                                             tracing::info!("📊 message_start: estimated_input={}", estimated_input_tokens);
-
-                            // S7: Release semaphore permit early once stream is warm
-                            // This allows new requests to start while this stream continues flowing
-                            if accumulated_output_tokens > 0 {
-                                if let Some(p) = permit_opt.take() {
-                                    drop(p);
-                                    tracing::debug!("🔓 Semaphore permit released — stream is flowing");
-                                }
-                            }
                                         }
 
                                         let reasoning_val = choice.delta.reasoning_content.as_ref()
@@ -974,6 +1013,7 @@ pub(crate) fn create_sse_stream(
                         yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n",
                             serde_json::to_string(&stop_event).unwrap_or_default())));
                     }
+                    stream_failed = true;
                     finalized = true;
                     break;
                 }
@@ -1013,6 +1053,9 @@ pub(crate) fn create_sse_stream(
                 serde_json::to_string(&stop_event).unwrap_or_default())));
             tracing::warn!("[STREAM] upstream ended without a terminal event — closed the message locally");
         }
+        // COR-20: the breaker sees the stream's terminal outcome, not the headers'.
+        record_stream_breaker_outcome(&circuit_breaker, &cb_model, cb_generation, stream_failed)
+            .await;
         // Issue #76: Record per-upstream-model token + duration metrics once per stream,
         // regardless of how it terminated (graceful [DONE], timeout, shutdown, error).
         // This ensures failed/aborted streams are visible in metrics too (CodeRabbit CR).
@@ -1023,12 +1066,81 @@ pub(crate) fn create_sse_stream(
 
 #[cfg(test)]
 mod stream_guard_tests {
-    use super::{needs_empty_content_guard, web_fetch_result_sse};
+    use super::{
+        hold_permit_for_stream, needs_empty_content_guard, record_stream_breaker_outcome,
+        web_fetch_result_sse,
+    };
+    use futures::StreamExt;
 
     #[test]
     fn fires_on_reasoning_only_turn() {
         // Turn started, no text, no tool_use -> the #106 silent-death condition.
         assert!(needs_empty_content_guard(true, false, false));
+    }
+
+    #[tokio::test]
+    async fn permit_lives_exactly_as_long_as_the_stream() {
+        // COR-20: the permit must not be released early just because data flowed.
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let source = futures::stream::iter(vec![1u8, 2, 3]);
+        let mut wrapped = Box::pin(hold_permit_for_stream(source, permit));
+
+        assert_eq!(wrapped.next().await, Some(1));
+        assert!(
+            semaphore.clone().try_acquire_owned().is_err(),
+            "permit must stay held while the stream is still running"
+        );
+
+        while wrapped.next().await.is_some() {}
+        assert!(
+            semaphore.clone().try_acquire_owned().is_ok(),
+            "permit is released when the stream ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_releases_the_permit() {
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let source = futures::stream::iter(vec![1u8]);
+        let mut wrapped = Box::pin(hold_permit_for_stream(source, permit));
+
+        assert_eq!(wrapped.next().await, Some(1));
+        drop(wrapped);
+        assert!(
+            semaphore.clone().try_acquire_owned().is_ok(),
+            "client disconnect must release the permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_stream_records_breaker_success() {
+        use crate::proxy::concurrency::CircuitBreakerMap;
+        let map = std::sync::Arc::new(CircuitBreakerMap::new(true, 2, 60));
+        let cb = map.get("model-a").await;
+        let (_, gen) = cb.is_allowed().await;
+        cb.record_failure(gen).await; // count=1, still Closed
+
+        record_stream_breaker_outcome(&map, "model-a", gen, false).await;
+
+        // Success must have reset the counter: one more failure cannot open it. Without
+        // the completion-time success the second failure would reach the threshold.
+        let (_, gen) = cb.is_allowed().await;
+        cb.record_failure(gen).await;
+        assert_eq!(cb.state().await, crate::circuit_breaker::CircuitState::Closed);
+    }
+
+    #[tokio::test]
+    async fn broken_stream_records_breaker_failure() {
+        use crate::proxy::concurrency::CircuitBreakerMap;
+        let map = std::sync::Arc::new(CircuitBreakerMap::new(true, 2, 60));
+        let cb = map.get("model-b").await;
+        let (_, gen) = cb.is_allowed().await;
+
+        record_stream_breaker_outcome(&map, "model-b", gen, true).await;
+        record_stream_breaker_outcome(&map, "model-b", gen, true).await;
+        assert_eq!(cb.state().await, crate::circuit_breaker::CircuitState::Open);
     }
 
     #[test]
