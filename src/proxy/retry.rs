@@ -31,12 +31,52 @@ pub(crate) fn thinking_model_chunk_timeout_secs() -> u64 {
         .unwrap_or(300)
 }
 
-/// Issue #79: heuristic detection of reasoning models that go silent during thinking and
-/// therefore need a longer chunk timeout. Case-insensitive substring match against the known
-/// silent reasoners.
+/// Per-model streaming capabilities that affect timeout policy (COR-12).
+/// Resolved from an EXACT model-id registry, never from substrings: a substring
+/// heuristic both misclassified lookalikes and silently missed real reasoners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamingCapabilities {
+    /// The model emits NO SSE events while it reasons (heavy silent reasoners), so the
+    /// normal inter-chunk timeout would cut it off mid-thought. Gets the longer
+    /// thinking-model chunk timeout.
+    pub silent_reasoner: bool,
+}
+
+impl StreamingCapabilities {
+    const fn standard() -> Self {
+        Self { silent_reasoner: false }
+    }
+
+    const fn silent_reasoner() -> Self {
+        Self { silent_reasoner: true }
+    }
+}
+
+/// Explicit default for every model absent from the registry: a standard streaming
+/// model that keeps emitting events. Absence from the registry is NOT evidence that a
+/// model reasons silently.
+const DEFAULT_STREAMING_CAPABILITIES: StreamingCapabilities = StreamingCapabilities::standard();
+
+/// Exact model-id registry of stream capabilities (case-insensitive on the full id).
+/// Deliberately small: extend only with ids verified against a live upstream. Every
+/// unlisted id gets `DEFAULT_STREAMING_CAPABILITIES`.
+fn streaming_capabilities(model: &str) -> Option<StreamingCapabilities> {
+    match model.to_ascii_lowercase().as_str() {
+        "deepseek-ai/deepseek-r1"
+        | "qwen/qwq-32b"
+        | "z-ai/glm-5.1"
+        | "openai/o1-mini"
+        | "o3-pro"
+        | "thinkingmachines/inkling"
+        | "nvidia/nemotron-3-ultra-550b-a55b" => Some(StreamingCapabilities::silent_reasoner()),
+        _ => None,
+    }
+}
+
+/// Issue #79 (COR-12): is this model a silent reasoner that needs a longer chunk
+/// timeout? Exact registry lookup with an explicit default; no substring matching.
 pub(crate) fn is_thinking_model(model: &str) -> bool {
-    let m = model.to_lowercase();
-    ["deepseek-r1", "qwq", "glm-5", "glm5", "-r1-", "o1-", "o3-"].iter().any(|p| m.contains(p))
+    streaming_capabilities(model).unwrap_or(DEFAULT_STREAMING_CAPABILITIES).silent_reasoner
 }
 
 /// Issue #79: per-request chunk timeout. Thinking models get
@@ -1191,33 +1231,62 @@ mod thinking_timeout_tests {
     use super::{is_thinking_model, resolve_chunk_timeout, thinking_model_chunk_timeout_secs};
 
     #[test]
-    fn detects_silent_reasoners_only() {
-        for m in
-            ["z-ai/glm-5.1", "deepseek-ai/deepseek-r1", "qwen/qwq-32b", "openai/o1-mini", "o3-pro"]
-        {
-            assert!(is_thinking_model(m), "{m} should be detected as a thinking model");
-        }
+    fn registry_flags_known_silent_reasoners() {
         for m in [
-            "moonshotai/kimi-k2.6",
-            "qwen/qwen3-coder",
-            "mistralai/mistral-small",
-            "claude-sonnet-4-6",
+            "deepseek-ai/deepseek-r1",
+            "qwen/qwq-32b",
+            "z-ai/glm-5.1",
+            "openai/o1-mini",
+            "o3-pro",
+            "thinkingmachines/inkling",
+            "nvidia/nemotron-3-ultra-550b-a55b",
         ] {
-            assert!(!is_thinking_model(m), "{m} should NOT be a thinking model");
+            assert!(is_thinking_model(m), "{m} is catalogued as a silent reasoner");
+        }
+        // Exact full id, case-insensitive: capitalization alone must not change policy.
+        assert!(is_thinking_model("ThinkingMachines/Inkling"));
+    }
+
+    #[test]
+    fn lookalike_models_do_not_inherit_by_substring() {
+        // The old substring heuristic classified every one of these as a silent reasoner
+        // (or would have). Only exact registry ids may match.
+        for m in [
+            "deepseek-ai/deepseek-r1-distill-qwen-7b",
+            "my-qwq-clone",
+            "z-ai/glm-5-turbo",
+            "openai/o1-mini-fake",
+            "not-o3-pro",
+            "nvidia/nemotron-3-super",
+            "inkling-mini",
+            "qwen/qwen3-coder",
+            "moonshotai/kimi-k2.6",
+        ] {
+            assert!(!is_thinking_model(m), "{m} must NOT match the registry by substring");
         }
     }
 
     #[test]
-    fn resolve_uses_longer_timeout_for_thinking() {
+    fn resolve_uses_longer_timeout_for_registered_reasoner() {
         // Save/restore the two env vars this test touches (no sibling test reads them).
+        let _guard =
+            crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let prev_t = std::env::var("THINKING_MODEL_CHUNK_TIMEOUT_SECS").ok();
         let prev_c = std::env::var("CHUNK_TIMEOUT_SECS").ok();
         std::env::remove_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS");
         std::env::remove_var("CHUNK_TIMEOUT_SECS");
 
         assert_eq!(thinking_model_chunk_timeout_secs(), 300, "default thinking timeout is 300s");
-        assert_eq!(resolve_chunk_timeout("z-ai/glm-5.1"), 300, "thinking model gets 300s");
-        assert_eq!(resolve_chunk_timeout("moonshotai/kimi-k2.6"), 120, "non-thinking gets 120s");
+        assert_eq!(resolve_chunk_timeout("thinkingmachines/inkling"), 300, "registered gets 300s");
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-ultra-550b-a55b"), 300);
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-super"), 120, "unlisted gets 120s");
+        assert_eq!(resolve_chunk_timeout("moonshotai/kimi-k2.6"), 120);
+
+        // Env override still wins for registered and unlisted models alike.
+        std::env::set_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS", "450");
+        std::env::set_var("CHUNK_TIMEOUT_SECS", "90");
+        assert_eq!(resolve_chunk_timeout("thinkingmachines/inkling"), 450);
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-super"), 90);
 
         match prev_t {
             Some(v) => std::env::set_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS", v),
