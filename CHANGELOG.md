@@ -20,6 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.28.14] - 2026-12-09
+
+### Changed
+- Audit nexus-beacon-receiver and harden the clone locally
+- Make post-merge notice-only; deploy explicitly
+
+### Fixed
+- Update hashbrown to 0.17.2
+- Hold model permits and charge the breaker on stream outcome
+- Forward Anthropic-only knobs per upstream dialect
+- Bound first-byte timeout retries with backoff and a metric
+- Resolve silent-reasoner timeout from an exact model registry
+- Let finish_reason=length win over tool calls
+- Stop pre-push from deploying
+- Resolve Cargo target dir instead of assuming target/release
+
+### Security
+- Audit nexus-beacon-receiver and harden the clone locally
+
+---
+
 ## [0.28.13] - 2026-12-08
 
 ### Fixed
