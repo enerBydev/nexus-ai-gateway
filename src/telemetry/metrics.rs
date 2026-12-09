@@ -136,6 +136,20 @@ pub fn record_upstream_tokens(upstream_model: &str, input_tokens: u32, output_to
     }
 }
 
+/// COR-13: Record a first-byte (response headers) timeout. Increments
+/// `nexus_first_byte_timeout_total` labelled by the upstream model/name and the
+/// outcome of the bounded retry policy: `retry` (same model retried), `fallback`
+/// (switched model) or `give_up` (budget exhausted, request fails).
+pub fn record_first_byte_timeout(upstream_model: &str, upstream_name: &str, outcome: &str) {
+    counter!(
+        "nexus_first_byte_timeout_total",
+        "upstream_model" => model_label(upstream_model),
+        "upstream_name" => upstream_name.to_string(),
+        "outcome" => outcome.to_string(),
+    )
+    .increment(1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +210,12 @@ mod tests {
     fn test_record_upstream_tokens_skips_zero() {
         // Zero-valued directions must not panic and must not emit a series for that direction.
         record_upstream_tokens("meta/llama-3-70b-instruct", 0, 0);
+    }
+
+    #[test]
+    fn test_record_first_byte_timeout_does_not_panic() {
+        for outcome in ["retry", "fallback", "give_up"] {
+            record_first_byte_timeout("meta/llama-3-70b-instruct", "default", outcome);
+        }
     }
 }

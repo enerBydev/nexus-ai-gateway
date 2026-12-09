@@ -131,6 +131,25 @@ pub(crate) const MAX_FALLBACKS: usize = 2;
 const MAX_TRANSPORT_RETRIES: u32 = 3;
 const TRANSPORT_BASE_DELAY_MS: u64 = 1000;
 
+/// COR-13: bounded retries of a first-byte stall on the SAME model before falling back
+/// or failing. Each retry costs another full first-byte timeout, so the budget stays
+/// small; the fallback chain is the next line of defence.
+pub(crate) const MAX_FIRST_BYTE_RETRIES: u32 = 2;
+const FIRST_BYTE_RETRY_BASE_DELAY_MS: u64 = 500;
+const FIRST_BYTE_RETRY_MAX_DELAY_MS: u64 = 2_000;
+
+/// COR-13: backoff for the Nth first-byte stall retry (0-based), or `None` once the
+/// bounded budget is spent. Pure policy so both retry loops share it and cannot loop
+/// forever: `None` is terminal for the retry path, and the delay grows monotonically
+/// up to a cap instead of unbounded exponential.
+pub(crate) fn first_byte_retry_delay_ms(stall: u32) -> Option<u64> {
+    if stall >= MAX_FIRST_BYTE_RETRIES {
+        return None;
+    }
+    let exp = FIRST_BYTE_RETRY_BASE_DELAY_MS.saturating_mul(1u64 << stall.min(16));
+    Some(exp.min(FIRST_BYTE_RETRY_MAX_DELAY_MS))
+}
+
 /// Whether an upstream HTTP status is fallback-eligible: a non-transient signal that THIS
 /// model is unavailable and another might work. 429 (rate limit) is Retryable elsewhere;
 /// 401/403 (auth) and 400 (bad request / context overflow) are config/input errors that a
@@ -250,6 +269,7 @@ pub(crate) async fn resilient_send(
 ) -> ProxyResult<openai::OpenAIResponse> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
+    let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
 
     loop {
         attempt += 1;
@@ -378,11 +398,49 @@ pub(crate) async fn resilient_send(
                     upstream_name,
                     first_byte_timeout_secs()
                 );
-                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
-                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
-                    attempt = 0;
+                // COR-13: retry the SAME model a bounded number of times with backoff
+                // before touching the fallback chain. `None` is terminal, so this can
+                // never loop forever.
+                if let Some(delay) = first_byte_retry_delay_ms(first_byte_stalls) {
+                    first_byte_stalls += 1;
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "retry",
+                    );
+                    tracing::warn!(
+                        "🔄 first-byte timeout (retry {}/{}) — retrying in {}ms",
+                        first_byte_stalls,
+                        MAX_FIRST_BYTE_RETRIES,
+                        delay
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        _ = crate::SHUTDOWN_TOKEN.cancelled() => {
+                            tracing::warn!("Server is draining — aborting first-byte retry");
+                            return Err(ProxyError::Upstream(
+                                "Server is shutting down — request not retried".to_string(),
+                            ));
+                        }
+                    }
                     continue;
                 }
+                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
+                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "fallback",
+                    );
+                    attempt = 0;
+                    first_byte_stalls = 0;
+                    continue;
+                }
+                crate::telemetry::metrics::record_first_byte_timeout(
+                    &openai_req.model,
+                    upstream_name,
+                    "give_up",
+                );
                 // CodeRabbit (#133): charge the breaker only when the whole fallback chain is
                 // exhausted, not once per stalled model — avoids tripping it prematurely when a
                 // single request stalls across multiple models.
@@ -631,6 +689,7 @@ pub(crate) async fn resilient_send_raw(
 ) -> ProxyResult<reqwest::Response> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
+    let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
 
     loop {
         attempt += 1;
@@ -745,17 +804,52 @@ pub(crate) async fn resilient_send_raw(
                 // Issue #83 (P0): the upstream accepted the connection but sent no response
                 // headers within the first-byte budget (model stall). Without this the stream
                 // hangs forever — reqwest's read_timeout only fires AFTER the first byte.
-                // Record a CB failure so a persistently-stalled model trips the breaker.
                 tracing::error!(
                     "⛔ [stream] first-byte timeout: upstream '{}' sent no response within {}s (model stall)",
                     upstream_name,
                     first_byte_timeout_secs()
                 );
-                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
-                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
-                    attempt = 0;
+                // COR-13: bounded same-model retries with backoff before the fallback chain.
+                if let Some(delay) = first_byte_retry_delay_ms(first_byte_stalls) {
+                    first_byte_stalls += 1;
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "retry",
+                    );
+                    tracing::warn!(
+                        "🔄 [stream] first-byte timeout (retry {}/{}) — retrying in {}ms",
+                        first_byte_stalls,
+                        MAX_FIRST_BYTE_RETRIES,
+                        delay
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        _ = crate::SHUTDOWN_TOKEN.cancelled() => {
+                            tracing::warn!("Server is draining — aborting first-byte retry");
+                            return Err(ProxyError::Upstream(
+                                "Server is shutting down — request not retried".to_string(),
+                            ));
+                        }
+                    }
                     continue;
                 }
+                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
+                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "fallback",
+                    );
+                    attempt = 0;
+                    first_byte_stalls = 0;
+                    continue;
+                }
+                crate::telemetry::metrics::record_first_byte_timeout(
+                    &openai_req.model,
+                    upstream_name,
+                    "give_up",
+                );
                 // CodeRabbit (#133): charge the breaker only when the whole fallback chain is
                 // exhausted, not once per stalled model — avoids tripping it prematurely when a
                 // single request stalls across multiple models.
@@ -1332,6 +1426,42 @@ mod transport_error_tests {
             .unwrap_err();
         let kind = classify_transport_error(&err);
         assert_eq!(kind, "builder", "URL-parse error should classify as 'builder'");
+    }
+}
+
+#[cfg(test)]
+mod first_byte_retry_policy_tests {
+    use super::{first_byte_retry_delay_ms, MAX_FIRST_BYTE_RETRIES};
+
+    #[test]
+    fn backoff_is_monotonic_and_bounded() {
+        let delays: Vec<u64> = (0..).map_while(first_byte_retry_delay_ms).collect();
+        assert_eq!(delays.len() as u32, MAX_FIRST_BYTE_RETRIES, "exactly the bounded budget");
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]), "monotonic non-decreasing backoff");
+        assert!(delays.iter().all(|d| *d > 0), "every retry waits");
+        assert!(delays.iter().all(|d| *d <= super::FIRST_BYTE_RETRY_MAX_DELAY_MS), "capped");
+    }
+
+    #[test]
+    fn policy_terminates_after_bounded_retries() {
+        let mut stalls = 0u32;
+        let mut total_ms = 0u64;
+        while let Some(delay) = first_byte_retry_delay_ms(stalls) {
+            total_ms += delay;
+            stalls += 1;
+            assert!(stalls <= 100, "policy must terminate");
+        }
+        assert_eq!(stalls, MAX_FIRST_BYTE_RETRIES, "no infinite retry loop");
+        assert!(
+            total_ms <= MAX_FIRST_BYTE_RETRIES as u64 * super::FIRST_BYTE_RETRY_MAX_DELAY_MS,
+            "total backoff is bounded"
+        );
+    }
+
+    #[test]
+    fn exhausted_budget_is_terminal() {
+        assert!(first_byte_retry_delay_ms(MAX_FIRST_BYTE_RETRIES).is_none());
+        assert!(first_byte_retry_delay_ms(u32::MAX).is_none(), "no shift overflow at extremes");
     }
 }
 
