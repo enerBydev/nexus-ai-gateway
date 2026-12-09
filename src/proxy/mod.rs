@@ -1160,6 +1160,63 @@ mod service_file_tests {
 }
 
 #[cfg(test)]
+mod ops_scripts_tests {
+    /// The post-merge hook runs on every `git pull` that lands on main -- including the
+    /// ones the git-sync daemon does every 60s. It used to rebuild, install and restart
+    /// the service from there, so a routine pull was an implicit deploy. Keep a future
+    /// edit from quietly reintroducing that.
+    #[test]
+    fn post_merge_hook_never_deploys() {
+        let hook = include_str!("../../scripts/hooks/post-merge");
+        for forbidden in [
+            "cargo build",
+            "cargo install",
+            "install -m",
+            "systemctl --user restart",
+            "systemctl --user start",
+        ] {
+            assert!(
+                !hook.contains(forbidden),
+                "post-merge must not deploy, but contains {forbidden:?}"
+            );
+        }
+        assert!(
+            hook.contains("task service-install"),
+            "post-merge should point at the explicit deploy command"
+        );
+    }
+
+    /// pre-push validates; it must not be a second implicit deployment layer.
+    #[test]
+    fn pre_push_hook_validates_only() {
+        let hook = include_str!("../../scripts/hooks/pre-push");
+        for forbidden in
+            ["Auto-deploy", "cargo build --release", "install -m 0755", "systemctl --user restart"]
+        {
+            assert!(
+                !hook.contains(forbidden),
+                "pre-push must not deploy, but contains {forbidden:?}"
+            );
+        }
+        assert!(hook.contains("cargo test"));
+        assert!(hook.contains("cargo clippy"));
+    }
+
+    /// A workstation can redirect Cargo's target dir (CARGO_TARGET_DIR or
+    /// .cargo/config.toml), so the Taskfile must ask cargo instead of hardcoding
+    /// target/release. An absolute BUILD_DIR also means the old `./{{.BUILD_DIR}}`
+    /// prefix would have been wrong.
+    #[test]
+    fn taskfile_resolves_target_dir_from_cargo() {
+        let taskfile = include_str!("../../Taskfile.yaml");
+        assert!(taskfile.contains("cargo-target-dir.sh"));
+        assert!(!taskfile.contains("BUILD_DIR: target/release"));
+        assert!(!taskfile.contains("./{{.BUILD_DIR}}"));
+        assert!(taskfile.contains("cargo build --release --locked"));
+    }
+}
+
+#[cfg(test)]
 mod keepalive_interval_tests {
     use crate::proxy::streaming::KEEPALIVE_INTERVAL_SECS;
 

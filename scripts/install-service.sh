@@ -71,7 +71,7 @@ if [[ -x "${BUILD_BINARY}" ]]; then
         install -m 0755 "${BUILD_BINARY}" "${BINARY_PATH}"
         ok "Binary updated: ${BINARY_PATH} now matches build output"
     else
-        ok "Binary freshness: matches target/release (md5=${SERVICE_HASH:0:8}...)"
+        ok "Binary freshness: matches build output (md5=${SERVICE_HASH:0:8}...)"
     fi
 fi
 
