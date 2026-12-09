@@ -1186,6 +1186,22 @@ mod ops_scripts_tests {
         );
     }
 
+    /// pre-push validates; it must not be a second implicit deployment layer.
+    #[test]
+    fn pre_push_hook_validates_only() {
+        let hook = include_str!("../../scripts/hooks/pre-push");
+        for forbidden in
+            ["Auto-deploy", "cargo build --release", "install -m 0755", "systemctl --user restart"]
+        {
+            assert!(
+                !hook.contains(forbidden),
+                "pre-push must not deploy, but contains {forbidden:?}"
+            );
+        }
+        assert!(hook.contains("cargo test"));
+        assert!(hook.contains("cargo clippy"));
+    }
+
     /// A workstation can redirect Cargo's target dir (CARGO_TARGET_DIR or
     /// .cargo/config.toml), so the Taskfile must ask cargo instead of hardcoding
     /// target/release. An absolute BUILD_DIR also means the old `./{{.BUILD_DIR}}`

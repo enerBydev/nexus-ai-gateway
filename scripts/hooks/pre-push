@@ -86,53 +86,6 @@ if [ "$remote_ref" = "refs/heads/main" ]; then
 	echo "✅ Pre-push validation passed"
 
 	# ═══════════════════════════════════════════════════════
-	# Auto-deploy: build and install release binary
-	# For gh pr merge / UI merge sync, git-sync daemon handles automatically
-	# Post-push auto-sync is below (Layer 2 of 3-layer sync system)
-	# ═══════════════════════════════════════════════════════
-	(
-		# Wait for push to complete
-		sleep 3
-
-		echo ""
-		echo "🔄 Auto-deploy: building release binary..."
-		if cargo build --release --locked 2>&1 | tail -3; then
-			BINARY="$(bash scripts/cargo-target-dir.sh)/release/nexus-ai-gateway"
-			if [ -f "$BINARY" ]; then
-				# Install to both locations with proper permissions
-				install -m 0755 "$BINARY" "$HOME/.cargo/bin/nexus-ai-gateway"
-				install -m 0755 "$BINARY" "$HOME/.local/bin/nexus-ai-gateway"
-
-				# Verify with MD5
-				ORIGINAL_MD5=$(md5sum "$BINARY" | cut -d' ' -f1)
-				CARGO_MD5=$(md5sum "$HOME/.cargo/bin/nexus-ai-gateway" | cut -d' ' -f1)
-				LOCAL_MD5=$(md5sum "$HOME/.local/bin/nexus-ai-gateway" | cut -d' ' -f1)
-
-				if [ "$ORIGINAL_MD5" = "$CARGO_MD5" ] && [ "$ORIGINAL_MD5" = "$LOCAL_MD5" ]; then
-					echo "✅ Binary installed and verified (~/.cargo/bin and ~/.local/bin)"
-				else
-					echo "⚠️  MD5 mismatch — binary may be corrupted"
-				fi
-
-				# Restart systemd service
-				systemctl --user restart nexus-ai-gateway.service
-				sleep 2
-
-				# Health check
-				if curl -sf http://localhost:8315/health >/dev/null 2>&1; then
-					echo "✅ Service restarted and healthy (port 8315)"
-				else
-					echo "⚠️  Service may have failed to start — check: systemctl --user status nexus-ai-gateway"
-				fi
-			else
-				echo "❌ Binary not found after build"
-			fi
-		else
-			echo "❌ Build failed — service NOT updated (previous binary still running)"
-		fi
-	) &
-
-	# ═══════════════════════════════════════════════════════
 	# Auto-sync: pull CI version bump commit after push
 	# This is Layer 2 of the 3-layer autonomous sync system.
 	# Layer 1 (git-sync daemon) provides backup coverage.

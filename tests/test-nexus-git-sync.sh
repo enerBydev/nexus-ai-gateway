@@ -248,6 +248,13 @@ else
     fail "pre-push hook does not contain git pull"
 fi
 
+# Test 11.2: pre-push validates only; it must not deploy or restart the service
+if grep -qE 'Auto-deploy|cargo build --release|install -m 0755|systemctl --user restart' "$PRE_PUSH_HOOK"; then
+    fail "pre-push hook still deploys implicitly"
+else
+    pass "pre-push hook does not deploy"
+fi
+
 # Summary
 echo ""
 echo "═══════════════════════════════════════"
