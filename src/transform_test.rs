@@ -1024,4 +1024,243 @@ mod tests {
         assert_eq!(result.usage.input_tokens, 0, "all tokens counted as cached");
         assert_eq!(result.usage.cache_read_input_tokens, Some(50), "clamped to prompt_tokens");
     }
+
+    // =========================================================================
+    // COR-19: stop_reason priority + tool-argument integrity
+    // =========================================================================
+
+    /// One assistant tool call, as an OpenAI-shaped response.
+    fn tool_call_response(
+        arguments: &str,
+        finish_reason: Option<&str>,
+    ) -> crate::models::openai::OpenAIResponse {
+        crate::models::openai::OpenAIResponse {
+            id: "test-tool".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "gpt-4".to_string(),
+            system_fingerprint: None,
+            choices: vec![crate::models::openai::Choice {
+                index: 0,
+                message: crate::models::openai::ChoiceMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![crate::models::openai::ToolCall {
+                        id: "call_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: crate::models::openai::FunctionCall {
+                            name: "Bash".to_string(),
+                            arguments: arguments.to_string(),
+                        },
+                    }]),
+                    reasoning_content: None,
+                    reasoning: None,
+                },
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn stop_reason_length_wins_over_tool_calls() {
+        use crate::transform::map_stop_reason;
+        // A truncated turn is reported as max_tokens even when a tool call was emitted:
+        // its arguments may be incomplete, so CC must not execute it as a full turn.
+        assert_eq!(map_stop_reason(Some("length"), true).as_deref(), Some("max_tokens"));
+        assert_eq!(map_stop_reason(Some("length"), false).as_deref(), Some("max_tokens"));
+    }
+
+    #[test]
+    fn stop_reason_tool_use_when_not_truncated() {
+        use crate::transform::map_stop_reason;
+        assert_eq!(map_stop_reason(Some("tool_calls"), true).as_deref(), Some("tool_use"));
+        assert_eq!(map_stop_reason(Some("stop"), true).as_deref(), Some("tool_use"));
+        assert_eq!(map_stop_reason(Some("stop"), false).as_deref(), Some("end_turn"));
+        assert_eq!(map_stop_reason(None, false), None);
+    }
+
+    #[test]
+    fn truncated_turn_with_tool_call_reports_max_tokens() {
+        use crate::transform::openai_to_anthropic;
+        let resp = openai_to_anthropic(
+            tool_call_response(r#"{"command":"ls"}"#, Some("length")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect("valid tool call still transforms");
+        assert_eq!(
+            resp.stop_reason.as_deref(),
+            Some("max_tokens"),
+            "length must win over the tool call so CC continues instead of executing a partial call"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_an_explicit_error_not_empty_input() {
+        use crate::error::ProxyError;
+        use crate::transform::openai_to_anthropic;
+        let err = openai_to_anthropic(
+            tool_call_response("{not valid json", Some("tool_calls")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect_err("invalid arguments must not silently become {}");
+        match err {
+            ProxyError::Transform(msg) => {
+                assert!(msg.contains("invalid JSON arguments"), "unexpected message: {msg}");
+                assert!(msg.contains("Bash"), "must name the offending tool: {msg}");
+            }
+            other => panic!("expected Transform error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn valid_tool_arguments_are_parsed_into_input() {
+        use crate::models::anthropic::ResponseContent;
+        use crate::transform::openai_to_anthropic;
+        let resp = openai_to_anthropic(
+            tool_call_response(r#"{"command":"ls -la"}"#, Some("tool_calls")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect("valid arguments transform");
+        assert_eq!(resp.stop_reason.as_deref(), Some("tool_use"));
+        match &resp.content[0] {
+            ResponseContent::ToolUse { input, .. } => assert_eq!(input["command"], "ls -la"),
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_tool_arguments_are_the_documented_empty_object() {
+        use crate::models::anthropic::ResponseContent;
+        use crate::transform::openai_to_anthropic;
+        // Empty string is the OpenAI convention for a no-argument tool call: `{}` is
+        // explicit here, unlike an unparseable payload which now errors.
+        let resp = openai_to_anthropic(tool_call_response("", Some("tool_calls")), "m", None)
+            .expect("empty arguments are accepted as {}");
+        match &resp.content[0] {
+            ResponseContent::ToolUse { input, .. } => assert_eq!(input, &json!({})),
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
+
+    // =========================================================================
+    // COR-14: per-dialect forwarding policy
+    // =========================================================================
+
+    /// Request carrying every Anthropic-native knob the dialect policy gates.
+    fn request_with_dialect_knobs() -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![Message {
+                role: "user".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                    cache_control: Some(json!({"type": "ephemeral"})),
+                }]),
+                extra: json!({}),
+            }],
+            max_tokens: 64,
+            temperature: None,
+            top_p: None,
+            top_k: Some(7),
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: Some(json!({"user_id": "user-secret-123"})),
+            extra: json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
+        }
+    }
+
+    #[test]
+    fn dialect_capability_matrix_is_explicit() {
+        use crate::config::UpstreamType;
+        use crate::transform::dialect_capabilities;
+
+        let anthropic = dialect_capabilities(UpstreamType::Anthropic);
+        assert!(
+            anthropic.cache_control
+                && anthropic.top_k
+                && anthropic.metadata
+                && anthropic.context_management
+        );
+
+        let nim = dialect_capabilities(UpstreamType::NIM);
+        assert!(nim.top_k, "NIM accepts top_k");
+        assert!(!nim.cache_control && !nim.metadata && !nim.context_management);
+
+        let openai = dialect_capabilities(UpstreamType::OpenAI);
+        assert!(
+            !openai.cache_control
+                && !openai.top_k
+                && !openai.metadata
+                && !openai.context_management
+        );
+
+        let openrouter = dialect_capabilities(UpstreamType::OpenRouter);
+        assert!(openrouter.top_k);
+        assert!(
+            !openrouter.cache_control && !openrouter.metadata && !openrouter.context_management
+        );
+    }
+
+    #[test]
+    fn anthropic_dialect_forwards_all_anthropic_knobs() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::Anthropic;
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert_eq!(body["top_k"], 7);
+        assert_eq!(body["metadata"]["user_id"], "user-secret-123");
+        assert_eq!(body["context_management"]["edits"][0]["type"], "clear_tool_uses_20250919");
+        assert_eq!(body["messages"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn openai_dialect_discards_unsupported_anthropic_knobs() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::OpenAI;
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("metadata").is_none(), "metadata must not be forwarded to OpenAI");
+        assert!(body.get("context_management").is_none());
+        assert!(body["messages"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn nim_dialect_forwards_only_top_k() {
+        let config = test_config(); // NIM by default
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert_eq!(body["top_k"], 7, "NIM accepts top_k");
+        assert!(body.get("metadata").is_none());
+        assert!(body.get("context_management").is_none());
+        assert!(body["messages"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn discard_diagnostic_names_field_and_dialect_but_no_value() {
+        use crate::config::UpstreamType;
+        use crate::transform::discard_diagnostic_message;
+
+        let msg = discard_diagnostic_message("metadata", UpstreamType::OpenAI);
+        assert!(msg.contains("metadata"));
+        assert!(msg.contains("openai"));
+        assert!(msg.contains("discarded"));
+        // The helper receives only the field name: no metadata value can ever appear.
+        assert!(!msg.contains("user-secret-123"));
+    }
 }

@@ -172,6 +172,7 @@ fn typed_variant_matches_json_variant() {
             tool_calls: None,
             tool_call_id: None,
             name: None,
+            cache_control: None,
         }],
         max_tokens: Some(100),
         temperature: None,
@@ -185,6 +186,9 @@ fn typed_variant_matches_json_variant() {
         reasoning_effort: None,
         thinking: None,
         response_format: None,
+        top_k: None,
+        metadata: None,
+        context_management: None,
     };
 
     let json_req = serde_json::to_value(&openai_req).unwrap();

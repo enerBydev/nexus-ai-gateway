@@ -31,12 +31,52 @@ pub(crate) fn thinking_model_chunk_timeout_secs() -> u64 {
         .unwrap_or(300)
 }
 
-/// Issue #79: heuristic detection of reasoning models that go silent during thinking and
-/// therefore need a longer chunk timeout. Case-insensitive substring match against the known
-/// silent reasoners.
+/// Per-model streaming capabilities that affect timeout policy (COR-12).
+/// Resolved from an EXACT model-id registry, never from substrings: a substring
+/// heuristic both misclassified lookalikes and silently missed real reasoners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamingCapabilities {
+    /// The model emits NO SSE events while it reasons (heavy silent reasoners), so the
+    /// normal inter-chunk timeout would cut it off mid-thought. Gets the longer
+    /// thinking-model chunk timeout.
+    pub silent_reasoner: bool,
+}
+
+impl StreamingCapabilities {
+    const fn standard() -> Self {
+        Self { silent_reasoner: false }
+    }
+
+    const fn silent_reasoner() -> Self {
+        Self { silent_reasoner: true }
+    }
+}
+
+/// Explicit default for every model absent from the registry: a standard streaming
+/// model that keeps emitting events. Absence from the registry is NOT evidence that a
+/// model reasons silently.
+const DEFAULT_STREAMING_CAPABILITIES: StreamingCapabilities = StreamingCapabilities::standard();
+
+/// Exact model-id registry of stream capabilities (case-insensitive on the full id).
+/// Deliberately small: extend only with ids verified against a live upstream. Every
+/// unlisted id gets `DEFAULT_STREAMING_CAPABILITIES`.
+fn streaming_capabilities(model: &str) -> Option<StreamingCapabilities> {
+    match model.to_ascii_lowercase().as_str() {
+        "deepseek-ai/deepseek-r1"
+        | "qwen/qwq-32b"
+        | "z-ai/glm-5.1"
+        | "openai/o1-mini"
+        | "o3-pro"
+        | "thinkingmachines/inkling"
+        | "nvidia/nemotron-3-ultra-550b-a55b" => Some(StreamingCapabilities::silent_reasoner()),
+        _ => None,
+    }
+}
+
+/// Issue #79 (COR-12): is this model a silent reasoner that needs a longer chunk
+/// timeout? Exact registry lookup with an explicit default; no substring matching.
 pub(crate) fn is_thinking_model(model: &str) -> bool {
-    let m = model.to_lowercase();
-    ["deepseek-r1", "qwq", "glm-5", "glm5", "-r1-", "o1-", "o3-"].iter().any(|p| m.contains(p))
+    streaming_capabilities(model).unwrap_or(DEFAULT_STREAMING_CAPABILITIES).silent_reasoner
 }
 
 /// Issue #79: per-request chunk timeout. Thinking models get
@@ -90,6 +130,25 @@ pub(crate) const MAX_FALLBACKS: usize = 2;
 /// the upstream never received the request — there is no backpressure signal to respect.
 const MAX_TRANSPORT_RETRIES: u32 = 3;
 const TRANSPORT_BASE_DELAY_MS: u64 = 1000;
+
+/// COR-13: bounded retries of a first-byte stall on the SAME model before falling back
+/// or failing. Each retry costs another full first-byte timeout, so the budget stays
+/// small; the fallback chain is the next line of defence.
+pub(crate) const MAX_FIRST_BYTE_RETRIES: u32 = 2;
+const FIRST_BYTE_RETRY_BASE_DELAY_MS: u64 = 500;
+const FIRST_BYTE_RETRY_MAX_DELAY_MS: u64 = 2_000;
+
+/// COR-13: backoff for the Nth first-byte stall retry (0-based), or `None` once the
+/// bounded budget is spent. Pure policy so both retry loops share it and cannot loop
+/// forever: `None` is terminal for the retry path, and the delay grows monotonically
+/// up to a cap instead of unbounded exponential.
+pub(crate) fn first_byte_retry_delay_ms(stall: u32) -> Option<u64> {
+    if stall >= MAX_FIRST_BYTE_RETRIES {
+        return None;
+    }
+    let exp = FIRST_BYTE_RETRY_BASE_DELAY_MS.saturating_mul(1u64 << stall.min(16));
+    Some(exp.min(FIRST_BYTE_RETRY_MAX_DELAY_MS))
+}
 
 /// Whether an upstream HTTP status is fallback-eligible: a non-transient signal that THIS
 /// model is unavailable and another might work. 429 (rate limit) is Retryable elsewhere;
@@ -210,6 +269,7 @@ pub(crate) async fn resilient_send(
 ) -> ProxyResult<openai::OpenAIResponse> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
+    let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
 
     loop {
         attempt += 1;
@@ -338,11 +398,49 @@ pub(crate) async fn resilient_send(
                     upstream_name,
                     first_byte_timeout_secs()
                 );
-                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
-                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
-                    attempt = 0;
+                // COR-13: retry the SAME model a bounded number of times with backoff
+                // before touching the fallback chain. `None` is terminal, so this can
+                // never loop forever.
+                if let Some(delay) = first_byte_retry_delay_ms(first_byte_stalls) {
+                    first_byte_stalls += 1;
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "retry",
+                    );
+                    tracing::warn!(
+                        "🔄 first-byte timeout (retry {}/{}) — retrying in {}ms",
+                        first_byte_stalls,
+                        MAX_FIRST_BYTE_RETRIES,
+                        delay
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        _ = crate::SHUTDOWN_TOKEN.cancelled() => {
+                            tracing::warn!("Server is draining — aborting first-byte retry");
+                            return Err(ProxyError::Upstream(
+                                "Server is shutting down — request not retried".to_string(),
+                            ));
+                        }
+                    }
                     continue;
                 }
+                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
+                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "fallback",
+                    );
+                    attempt = 0;
+                    first_byte_stalls = 0;
+                    continue;
+                }
+                crate::telemetry::metrics::record_first_byte_timeout(
+                    &openai_req.model,
+                    upstream_name,
+                    "give_up",
+                );
                 // CodeRabbit (#133): charge the breaker only when the whole fallback chain is
                 // exhausted, not once per stalled model — avoids tripping it prematurely when a
                 // single request stalls across multiple models.
@@ -577,9 +675,12 @@ pub(crate) async fn resilient_send(
     }
 }
 
-/// Resilient send for streaming: returns raw reqwest::Response (not parsed).
+/// Resilient send for streaming: returns raw reqwest::Response (not parsed) plus the
+/// circuit-breaker generation it was admitted under.
 /// Same retry logic as resilient_send but returns the response for streaming.
 /// Issue #71: transport errors now enter the retry/fallback pipeline.
+/// COR-20: success is NOT recorded here — the caller records it when the STREAM
+/// completes, so a response whose body breaks mid-stream is not counted as healthy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resilient_send_raw(
     client: &Client,
@@ -588,9 +689,10 @@ pub(crate) async fn resilient_send_raw(
     upstream_name: &str,
     circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     client_headers: &crate::proxy::headers::ClientHeaders,
-) -> ProxyResult<reqwest::Response> {
+) -> ProxyResult<(reqwest::Response, u32)> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
+    let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
 
     loop {
         attempt += 1;
@@ -705,17 +807,52 @@ pub(crate) async fn resilient_send_raw(
                 // Issue #83 (P0): the upstream accepted the connection but sent no response
                 // headers within the first-byte budget (model stall). Without this the stream
                 // hangs forever — reqwest's read_timeout only fires AFTER the first byte.
-                // Record a CB failure so a persistently-stalled model trips the breaker.
                 tracing::error!(
                     "⛔ [stream] first-byte timeout: upstream '{}' sent no response within {}s (model stall)",
                     upstream_name,
                     first_byte_timeout_secs()
                 );
-                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
-                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
-                    attempt = 0;
+                // COR-13: bounded same-model retries with backoff before the fallback chain.
+                if let Some(delay) = first_byte_retry_delay_ms(first_byte_stalls) {
+                    first_byte_stalls += 1;
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "retry",
+                    );
+                    tracing::warn!(
+                        "🔄 [stream] first-byte timeout (retry {}/{}) — retrying in {}ms",
+                        first_byte_stalls,
+                        MAX_FIRST_BYTE_RETRIES,
+                        delay
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                        _ = crate::SHUTDOWN_TOKEN.cancelled() => {
+                            tracing::warn!("Server is draining — aborting first-byte retry");
+                            return Err(ProxyError::Upstream(
+                                "Server is shutting down — request not retried".to_string(),
+                            ));
+                        }
+                    }
                     continue;
                 }
+                // Issue #67: a stall means THIS model is unavailable — try a fallback model.
+                if try_next_fallback(openai_req, &mut fallback_used).is_some() {
+                    crate::telemetry::metrics::record_first_byte_timeout(
+                        &openai_req.model,
+                        upstream_name,
+                        "fallback",
+                    );
+                    attempt = 0;
+                    first_byte_stalls = 0;
+                    continue;
+                }
+                crate::telemetry::metrics::record_first_byte_timeout(
+                    &openai_req.model,
+                    upstream_name,
+                    "give_up",
+                );
                 // CodeRabbit (#133): charge the breaker only when the whole fallback chain is
                 // exhausted, not once per stalled model — avoids tripping it prematurely when a
                 // single request stalls across multiple models.
@@ -730,12 +867,13 @@ pub(crate) async fn resilient_send_raw(
         let status = response.status();
 
         if status.is_success() {
-            cb.record_success(generation).await;
+            // COR-20: do NOT record success on headers alone. The caller owns the
+            // stream and records the breaker outcome when it completes (or fails).
             OverflowLoopTracker::reset_tracker(&openai_req.model);
             if attempt > 1 {
                 tracing::info!("🔄 Streaming request succeeded on attempt #{}", attempt);
             }
-            return Ok(response);
+            return Ok((response, generation));
         }
 
         let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
@@ -1122,6 +1260,9 @@ mod fallback_tests {
             reasoning_effort: None,
             thinking: None,
             response_format: None,
+            top_k: None,
+            metadata: None,
+            context_management: None,
         }
     }
 
@@ -1191,33 +1332,62 @@ mod thinking_timeout_tests {
     use super::{is_thinking_model, resolve_chunk_timeout, thinking_model_chunk_timeout_secs};
 
     #[test]
-    fn detects_silent_reasoners_only() {
-        for m in
-            ["z-ai/glm-5.1", "deepseek-ai/deepseek-r1", "qwen/qwq-32b", "openai/o1-mini", "o3-pro"]
-        {
-            assert!(is_thinking_model(m), "{m} should be detected as a thinking model");
-        }
+    fn registry_flags_known_silent_reasoners() {
         for m in [
-            "moonshotai/kimi-k2.6",
-            "qwen/qwen3-coder",
-            "mistralai/mistral-small",
-            "claude-sonnet-4-6",
+            "deepseek-ai/deepseek-r1",
+            "qwen/qwq-32b",
+            "z-ai/glm-5.1",
+            "openai/o1-mini",
+            "o3-pro",
+            "thinkingmachines/inkling",
+            "nvidia/nemotron-3-ultra-550b-a55b",
         ] {
-            assert!(!is_thinking_model(m), "{m} should NOT be a thinking model");
+            assert!(is_thinking_model(m), "{m} is catalogued as a silent reasoner");
+        }
+        // Exact full id, case-insensitive: capitalization alone must not change policy.
+        assert!(is_thinking_model("ThinkingMachines/Inkling"));
+    }
+
+    #[test]
+    fn lookalike_models_do_not_inherit_by_substring() {
+        // The old substring heuristic classified every one of these as a silent reasoner
+        // (or would have). Only exact registry ids may match.
+        for m in [
+            "deepseek-ai/deepseek-r1-distill-qwen-7b",
+            "my-qwq-clone",
+            "z-ai/glm-5-turbo",
+            "openai/o1-mini-fake",
+            "not-o3-pro",
+            "nvidia/nemotron-3-super",
+            "inkling-mini",
+            "qwen/qwen3-coder",
+            "moonshotai/kimi-k2.6",
+        ] {
+            assert!(!is_thinking_model(m), "{m} must NOT match the registry by substring");
         }
     }
 
     #[test]
-    fn resolve_uses_longer_timeout_for_thinking() {
+    fn resolve_uses_longer_timeout_for_registered_reasoner() {
         // Save/restore the two env vars this test touches (no sibling test reads them).
+        let _guard =
+            crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let prev_t = std::env::var("THINKING_MODEL_CHUNK_TIMEOUT_SECS").ok();
         let prev_c = std::env::var("CHUNK_TIMEOUT_SECS").ok();
         std::env::remove_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS");
         std::env::remove_var("CHUNK_TIMEOUT_SECS");
 
         assert_eq!(thinking_model_chunk_timeout_secs(), 300, "default thinking timeout is 300s");
-        assert_eq!(resolve_chunk_timeout("z-ai/glm-5.1"), 300, "thinking model gets 300s");
-        assert_eq!(resolve_chunk_timeout("moonshotai/kimi-k2.6"), 120, "non-thinking gets 120s");
+        assert_eq!(resolve_chunk_timeout("thinkingmachines/inkling"), 300, "registered gets 300s");
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-ultra-550b-a55b"), 300);
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-super"), 120, "unlisted gets 120s");
+        assert_eq!(resolve_chunk_timeout("moonshotai/kimi-k2.6"), 120);
+
+        // Env override still wins for registered and unlisted models alike.
+        std::env::set_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS", "450");
+        std::env::set_var("CHUNK_TIMEOUT_SECS", "90");
+        assert_eq!(resolve_chunk_timeout("thinkingmachines/inkling"), 450);
+        assert_eq!(resolve_chunk_timeout("nvidia/nemotron-3-super"), 90);
 
         match prev_t {
             Some(v) => std::env::set_var("THINKING_MODEL_CHUNK_TIMEOUT_SECS", v),
@@ -1263,6 +1433,42 @@ mod transport_error_tests {
             .unwrap_err();
         let kind = classify_transport_error(&err);
         assert_eq!(kind, "builder", "URL-parse error should classify as 'builder'");
+    }
+}
+
+#[cfg(test)]
+mod first_byte_retry_policy_tests {
+    use super::{first_byte_retry_delay_ms, MAX_FIRST_BYTE_RETRIES};
+
+    #[test]
+    fn backoff_is_monotonic_and_bounded() {
+        let delays: Vec<u64> = (0..).map_while(first_byte_retry_delay_ms).collect();
+        assert_eq!(delays.len() as u32, MAX_FIRST_BYTE_RETRIES, "exactly the bounded budget");
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]), "monotonic non-decreasing backoff");
+        assert!(delays.iter().all(|d| *d > 0), "every retry waits");
+        assert!(delays.iter().all(|d| *d <= super::FIRST_BYTE_RETRY_MAX_DELAY_MS), "capped");
+    }
+
+    #[test]
+    fn policy_terminates_after_bounded_retries() {
+        let mut stalls = 0u32;
+        let mut total_ms = 0u64;
+        while let Some(delay) = first_byte_retry_delay_ms(stalls) {
+            total_ms += delay;
+            stalls += 1;
+            assert!(stalls <= 100, "policy must terminate");
+        }
+        assert_eq!(stalls, MAX_FIRST_BYTE_RETRIES, "no infinite retry loop");
+        assert!(
+            total_ms <= MAX_FIRST_BYTE_RETRIES as u64 * super::FIRST_BYTE_RETRY_MAX_DELAY_MS,
+            "total backoff is bounded"
+        );
+    }
+
+    #[test]
+    fn exhausted_budget_is_terminal() {
+        assert!(first_byte_retry_delay_ms(MAX_FIRST_BYTE_RETRIES).is_none());
+        assert!(first_byte_retry_delay_ms(u32::MAX).is_none(), "no shift overflow at extremes");
     }
 }
 
