@@ -1024,4 +1024,125 @@ mod tests {
         assert_eq!(result.usage.input_tokens, 0, "all tokens counted as cached");
         assert_eq!(result.usage.cache_read_input_tokens, Some(50), "clamped to prompt_tokens");
     }
+
+    // =========================================================================
+    // COR-19: stop_reason priority + tool-argument integrity
+    // =========================================================================
+
+    /// One assistant tool call, as an OpenAI-shaped response.
+    fn tool_call_response(
+        arguments: &str,
+        finish_reason: Option<&str>,
+    ) -> crate::models::openai::OpenAIResponse {
+        crate::models::openai::OpenAIResponse {
+            id: "test-tool".to_string(),
+            object: "chat.completion".to_string(),
+            created: 0,
+            model: "gpt-4".to_string(),
+            system_fingerprint: None,
+            choices: vec![crate::models::openai::Choice {
+                index: 0,
+                message: crate::models::openai::ChoiceMessage {
+                    role: "assistant".to_string(),
+                    content: None,
+                    tool_calls: Some(vec![crate::models::openai::ToolCall {
+                        id: "call_1".to_string(),
+                        call_type: "function".to_string(),
+                        function: crate::models::openai::FunctionCall {
+                            name: "Bash".to_string(),
+                            arguments: arguments.to_string(),
+                        },
+                    }]),
+                    reasoning_content: None,
+                    reasoning: None,
+                },
+                finish_reason: finish_reason.map(str::to_string),
+            }],
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn stop_reason_length_wins_over_tool_calls() {
+        use crate::transform::map_stop_reason;
+        // A truncated turn is reported as max_tokens even when a tool call was emitted:
+        // its arguments may be incomplete, so CC must not execute it as a full turn.
+        assert_eq!(map_stop_reason(Some("length"), true).as_deref(), Some("max_tokens"));
+        assert_eq!(map_stop_reason(Some("length"), false).as_deref(), Some("max_tokens"));
+    }
+
+    #[test]
+    fn stop_reason_tool_use_when_not_truncated() {
+        use crate::transform::map_stop_reason;
+        assert_eq!(map_stop_reason(Some("tool_calls"), true).as_deref(), Some("tool_use"));
+        assert_eq!(map_stop_reason(Some("stop"), true).as_deref(), Some("tool_use"));
+        assert_eq!(map_stop_reason(Some("stop"), false).as_deref(), Some("end_turn"));
+        assert_eq!(map_stop_reason(None, false), None);
+    }
+
+    #[test]
+    fn truncated_turn_with_tool_call_reports_max_tokens() {
+        use crate::transform::openai_to_anthropic;
+        let resp = openai_to_anthropic(
+            tool_call_response(r#"{"command":"ls"}"#, Some("length")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect("valid tool call still transforms");
+        assert_eq!(
+            resp.stop_reason.as_deref(),
+            Some("max_tokens"),
+            "length must win over the tool call so CC continues instead of executing a partial call"
+        );
+    }
+
+    #[test]
+    fn invalid_tool_arguments_are_an_explicit_error_not_empty_input() {
+        use crate::error::ProxyError;
+        use crate::transform::openai_to_anthropic;
+        let err = openai_to_anthropic(
+            tool_call_response("{not valid json", Some("tool_calls")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect_err("invalid arguments must not silently become {}");
+        match err {
+            ProxyError::Transform(msg) => {
+                assert!(msg.contains("invalid JSON arguments"), "unexpected message: {msg}");
+                assert!(msg.contains("Bash"), "must name the offending tool: {msg}");
+            }
+            other => panic!("expected Transform error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn valid_tool_arguments_are_parsed_into_input() {
+        use crate::models::anthropic::ResponseContent;
+        use crate::transform::openai_to_anthropic;
+        let resp = openai_to_anthropic(
+            tool_call_response(r#"{"command":"ls -la"}"#, Some("tool_calls")),
+            "claude-sonnet-4-6",
+            None,
+        )
+        .expect("valid arguments transform");
+        assert_eq!(resp.stop_reason.as_deref(), Some("tool_use"));
+        match &resp.content[0] {
+            ResponseContent::ToolUse { input, .. } => assert_eq!(input["command"], "ls -la"),
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_tool_arguments_are_the_documented_empty_object() {
+        use crate::models::anthropic::ResponseContent;
+        use crate::transform::openai_to_anthropic;
+        // Empty string is the OpenAI convention for a no-argument tool call: `{}` is
+        // explicit here, unlike an unparseable payload which now errors.
+        let resp = openai_to_anthropic(tool_call_response("", Some("tool_calls")), "m", None)
+            .expect("empty arguments are accepted as {}");
+        match &resp.content[0] {
+            ResponseContent::ToolUse { input, .. } => assert_eq!(input, &json!({})),
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
 }

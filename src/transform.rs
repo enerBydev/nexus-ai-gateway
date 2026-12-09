@@ -570,8 +570,24 @@ pub fn openai_to_anthropic(
     // Add tool calls if present
     if let Some(tool_calls) = &choice.message.tool_calls {
         for (i, tool_call) in tool_calls.iter().enumerate() {
-            let input: Value =
-                serde_json::from_str(&tool_call.function.arguments).unwrap_or_else(|_| json!({}));
+            // COR-19: never coerce invalid arguments to `{}` — that hands CC a tool_use
+            // with empty input and can execute the wrong tool call. The one well-defined
+            // exception is an EMPTY string, which OpenAI-style upstreams emit for tools
+            // that take no parameters.
+            let raw_args = &tool_call.function.arguments;
+            let input: Value = if raw_args.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(raw_args).map_err(|e| {
+                    ProxyError::Transform(format!(
+                        "Tool call '{}' (id '{}') returned invalid JSON arguments: {} (raw: {})",
+                        tool_call.function.name,
+                        tool_call.id,
+                        e,
+                        crate::str_utils::safe_truncate(raw_args, 200)
+                    ))
+                })?
+            };
 
             content.push(anthropic::ResponseContent::ToolUse {
                 content_type: "tool_use".to_string(),
@@ -587,20 +603,11 @@ pub fn openai_to_anthropic(
     let has_tool_calls =
         choice.message.tool_calls.as_ref().map(|tc| !tc.is_empty()).unwrap_or(false);
 
-    let stop_reason = if has_tool_calls {
-        Some("tool_use".to_string())
-    } else {
-        choice
-            .finish_reason
-            .as_ref()
-            .map(|r| match r.as_str() {
-                "tool_calls" => "end_turn",
-                "stop" => "end_turn",
-                "length" => "max_tokens",
-                _ => "end_turn",
-            })
-            .map(String::from)
-    };
+    // COR-19: single source of truth for the mapping (also used by the streaming path).
+    // `finish_reason=length` wins over tool calls: the turn was truncated, so CC must
+    // see `max_tokens` (and continue/compact) instead of treating the partial tool
+    // call as a complete `tool_use` turn.
+    let stop_reason = map_stop_reason(choice.finish_reason.as_deref(), has_tool_calls);
 
     Ok(anthropic::AnthropicResponse {
         id: resp.id,
@@ -671,7 +678,15 @@ pub fn openai_to_anthropic(
 
 /// Map OpenAI finish reason to Anthropic stop reason
 /// Phase 5: Added has_tool_calls parameter for tool detection
+///
+/// COR-19: priority is explicit. A truncated turn (`length`) is reported as
+/// `max_tokens` even when the model managed to emit a tool call before running out of
+/// budget: the arguments may be incomplete, so telling CC `tool_use` would make it
+/// execute a half-written call. Otherwise any tool call means `tool_use`.
 pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> Option<String> {
+    if finish_reason == Some("length") {
+        return Some("max_tokens".to_string());
+    }
     if has_tool_calls {
         return Some("tool_use".to_string());
     }
@@ -679,7 +694,6 @@ pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> Opt
         match r {
             "tool_calls" => "end_turn",
             "stop" => "end_turn",
-            "length" => "max_tokens",
             _ => "end_turn",
         }
         .to_string()
