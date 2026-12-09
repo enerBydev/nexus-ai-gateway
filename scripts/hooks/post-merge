@@ -85,8 +85,8 @@ fi
   if [ "$NEED_REBUILD" = true ]; then
     echo ""
     echo "🔨 Building release binary..."
-    if cargo build --release 2>&1 | tail -3; then
-      BUILT_BIN="./target/release/nexus-ai-gateway"
+    if cargo build --release --locked 2>&1 | tail -3; then
+      BUILT_BIN="$(bash scripts/cargo-target-dir.sh)/release/nexus-ai-gateway"
       if [ ! -x "$BUILT_BIN" ]; then
         echo "❌ Built binary not found: $BUILT_BIN"
         exit 1
@@ -105,7 +105,7 @@ fi
 
       if [ "$BUILD_MD5" != "$CARGO_MD5" ]; then
         echo "❌ CRITICAL: md5 mismatch after install!"
-        echo "   target/release: $BUILD_MD5"
+        echo "   build output:   $BUILD_MD5"
         echo "   ~/.cargo/bin:   $CARGO_MD5"
         echo "   DO NOT RESTART — binary is corrupt"
         exit 1

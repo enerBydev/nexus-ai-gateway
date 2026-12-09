@@ -28,7 +28,8 @@ cargo build --release
 
 ```bash
 # Interactive setup wizard (fastest path to working)
-./target/release/nexus-ai-gateway setup --quick
+# `cargo run` finds the binary wherever Cargo actually put it (CARGO_TARGET_DIR, etc.)
+cargo run --release -- setup --quick
 ```
 
 > **Note**: The wizard validates your API key, scans the Claude Code binary for model IDs, and writes `~/.nexus-ai-gateway.env` with sensible defaults.
@@ -37,10 +38,10 @@ cargo build --release
 
 ```bash
 # Foreground mode
-./target/release/nexus-ai-gateway
+cargo run --release
 
 # Or daemon mode
-./target/release/nexus-ai-gateway --daemon
+cargo run --release -- --daemon
 ```
 
 ### Point Claude Code at the Proxy

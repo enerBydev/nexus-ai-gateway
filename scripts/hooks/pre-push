@@ -96,8 +96,8 @@ if [ "$remote_ref" = "refs/heads/main" ]; then
 
 		echo ""
 		echo "🔄 Auto-deploy: building release binary..."
-		if cargo build --release 2>&1 | tail -3; then
-			BINARY="target/release/nexus-ai-gateway"
+		if cargo build --release --locked 2>&1 | tail -3; then
+			BINARY="$(bash scripts/cargo-target-dir.sh)/release/nexus-ai-gateway"
 			if [ -f "$BINARY" ]; then
 				# Install to both locations with proper permissions
 				install -m 0755 "$BINARY" "$HOME/.cargo/bin/nexus-ai-gateway"

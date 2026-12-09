@@ -70,6 +70,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Cargo's real target dir (honours CARGO_TARGET_DIR / .cargo/config.toml)
+TARGET_DIR="$(bash scripts/cargo-target-dir.sh)"
+
 # Get port from env file
 get_port() {
     grep "^PORT=" "${ENV_FILE}" 2>/dev/null | cut -d= -f2 || echo "8315"
@@ -126,7 +129,7 @@ if [[ "${CHECK_ONLY}" == true ]]; then
     echo ""
 
     INSTALLED_BINARY="${HOME}/.cargo/bin/${BINARY_NAME}"
-    SOURCE_BINARY="./target/release/${BINARY_NAME}"
+    SOURCE_BINARY="${TARGET_DIR}/release/${BINARY_NAME}"
     PORT=$(get_port)
 
     info "Current version (installed): $(get_binary_version "${INSTALLED_BINARY}")"
@@ -235,8 +238,8 @@ info "Source version after pull: ${NEW_VERSION}"
 
 # --- Build release ---
 echo ""
-info "Building release binary (cargo build --release)..."
-if ! cargo build --release; then
+info "Building release binary (cargo build --release --locked)..."
+if ! cargo build --release --locked; then
     err "Build failed"
     info "Service remains at old version: ${OLD_VERSION}"
     exit 1
@@ -244,7 +247,7 @@ fi
 ok "Build completed"
 
 # Verify built binary exists
-BUILT_BINARY="./target/release/${BINARY_NAME}"
+BUILT_BINARY="${TARGET_DIR}/release/${BINARY_NAME}"
 if [[ ! -x "${BUILT_BINARY}" ]]; then
     err "Built binary not found: ${BUILT_BINARY}"
     exit 1

@@ -131,13 +131,14 @@ fi
 # Fallback: build locally against this host's glibc.
 if [ -z "$STAGED" ]; then
   echo ""
-  echo "🔨 Falling back to local build (cargo build --release)…"
+  echo "🔨 Falling back to local build (cargo build --release --locked)…"
   REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  if ! (cd "$REPO_DIR" && cargo build --release); then
+  if ! (cd "$REPO_DIR" && cargo build --release --locked); then
     echo "❌ Local build failed — prod NOT changed." >&2
     exit 1
   fi
-  BUILT="$REPO_DIR/target/release/$BINARY_NAME"
+  TARGET_DIR="$(bash "$REPO_DIR/scripts/cargo-target-dir.sh")"
+  BUILT="$TARGET_DIR/release/$BINARY_NAME"
   BUILT_VER="$("$BUILT" --version 2>/dev/null | awk '{print $2}')"
   if [ "$BUILT_VER" != "$LATEST_VER" ]; then
     echo "❌ Built v${BUILT_VER:-<none>} != latest v$LATEST_VER — your checkout is behind." >&2
