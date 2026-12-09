@@ -129,6 +129,14 @@ fn redact_request_for_log(req: &mut anthropic::AnthropicRequest) {
     }
 }
 
+/// COR-14: metadata values are client identifiers. Replace the whole object before
+/// logging the transformed request; only the presence of metadata is ever logged.
+fn redact_metadata_for_log(metadata: &mut Option<serde_json::Value>) {
+    if metadata.is_some() {
+        *metadata = Some(serde_json::json!({"redacted": true}));
+    }
+}
+
 /// Content-free description of a request for normal verbose logs.
 fn request_log_summary(req: &anthropic::AnthropicRequest) -> String {
     let tools = req.tools.as_ref().map_or(0, Vec::len);
@@ -415,9 +423,13 @@ pub async fn proxy_handler(
     }
 
     if config.verbose {
+        // COR-14: the transformed request may carry client metadata now; its values
+        // must never reach a log line, even an explicit verbose dump.
+        let mut loggable = openai_req.clone();
+        redact_metadata_for_log(&mut loggable.metadata);
         tracing::trace!(
             "Transformed OpenAI request: {}",
-            serde_json::to_string_pretty(&openai_req).unwrap_or_default()
+            serde_json::to_string_pretty(&loggable).unwrap_or_default()
         );
     }
 
@@ -803,6 +815,20 @@ mod log_redaction_tests {
         assert!(!summary.contains("TOP_SECRET_PROMPT"));
         assert!(summary.contains("messages=1"));
         assert!(summary.contains("stream=true"));
+    }
+
+    #[test]
+    fn transformed_metadata_is_redacted_before_logging() {
+        let mut metadata = Some(serde_json::json!({"user_id": "user-secret-123"}));
+        redact_metadata_for_log(&mut metadata);
+        let rendered = serde_json::to_string(&metadata).expect("serialize");
+        assert!(!rendered.contains("user-secret-123"), "metadata values must never be logged");
+        assert!(rendered.contains("redacted"));
+
+        // Absent metadata stays absent (no empty object injected into the dump).
+        let mut none = None;
+        redact_metadata_for_log(&mut none);
+        assert!(none.is_none());
     }
 }
 

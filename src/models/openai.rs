@@ -38,6 +38,17 @@ pub struct OpenAIRequest {
     /// `output_config.format` (json_schema) so NIM/OpenAI upstreams honor the schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Value>,
+    /// COR-14: sampling cutoff. Forwarded only to dialects that accept it (see
+    /// `transform::dialect_capabilities`); dropped with a diagnostic otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// COR-14: request metadata (client identifiers). Forwarded only to dialects that
+    /// accept it. Its VALUES must never be logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    /// COR-14: Anthropic context-editing config. Forwarded only to the Anthropic dialect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_management: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +61,10 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// COR-14: prompt-cache breakpoint preserved from the client's Anthropic blocks.
+    /// Kept only when the target dialect accepts cache markers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

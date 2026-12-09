@@ -1256,6 +1256,9 @@ mod fallback_tests {
             reasoning_effort: None,
             thinking: None,
             response_format: None,
+            top_k: None,
+            metadata: None,
+            context_management: None,
         }
     }
 

@@ -1145,4 +1145,122 @@ mod tests {
             other => panic!("expected tool_use, got {other:?}"),
         }
     }
+
+    // =========================================================================
+    // COR-14: per-dialect forwarding policy
+    // =========================================================================
+
+    /// Request carrying every Anthropic-native knob the dialect policy gates.
+    fn request_with_dialect_knobs() -> AnthropicRequest {
+        AnthropicRequest {
+            model: "claude-sonnet-4-6".to_string(),
+            messages: vec![Message {
+                role: "user".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::Text {
+                    text: "hi".to_string(),
+                    cache_control: Some(json!({"type": "ephemeral"})),
+                }]),
+                extra: json!({}),
+            }],
+            max_tokens: 64,
+            temperature: None,
+            top_p: None,
+            top_k: Some(7),
+            stop_sequences: None,
+            stream: None,
+            tools: None,
+            system: None,
+            metadata: Some(json!({"user_id": "user-secret-123"})),
+            extra: json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
+        }
+    }
+
+    #[test]
+    fn dialect_capability_matrix_is_explicit() {
+        use crate::config::UpstreamType;
+        use crate::transform::dialect_capabilities;
+
+        let anthropic = dialect_capabilities(UpstreamType::Anthropic);
+        assert!(
+            anthropic.cache_control
+                && anthropic.top_k
+                && anthropic.metadata
+                && anthropic.context_management
+        );
+
+        let nim = dialect_capabilities(UpstreamType::NIM);
+        assert!(nim.top_k, "NIM accepts top_k");
+        assert!(!nim.cache_control && !nim.metadata && !nim.context_management);
+
+        let openai = dialect_capabilities(UpstreamType::OpenAI);
+        assert!(
+            !openai.cache_control
+                && !openai.top_k
+                && !openai.metadata
+                && !openai.context_management
+        );
+
+        let openrouter = dialect_capabilities(UpstreamType::OpenRouter);
+        assert!(openrouter.top_k);
+        assert!(
+            !openrouter.cache_control && !openrouter.metadata && !openrouter.context_management
+        );
+    }
+
+    #[test]
+    fn anthropic_dialect_forwards_all_anthropic_knobs() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::Anthropic;
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert_eq!(body["top_k"], 7);
+        assert_eq!(body["metadata"]["user_id"], "user-secret-123");
+        assert_eq!(body["context_management"]["edits"][0]["type"], "clear_tool_uses_20250919");
+        assert_eq!(body["messages"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn openai_dialect_discards_unsupported_anthropic_knobs() {
+        let mut config = test_config();
+        config.upstream_type = crate::config::UpstreamType::OpenAI;
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert!(body.get("top_k").is_none());
+        assert!(body.get("metadata").is_none(), "metadata must not be forwarded to OpenAI");
+        assert!(body.get("context_management").is_none());
+        assert!(body["messages"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn nim_dialect_forwards_only_top_k() {
+        let config = test_config(); // NIM by default
+
+        let result = anthropic_to_openai(request_with_dialect_knobs(), &config, "default")
+            .expect("transform");
+        let body = serde_json::to_value(result.request).expect("serialize request");
+
+        assert_eq!(body["top_k"], 7, "NIM accepts top_k");
+        assert!(body.get("metadata").is_none());
+        assert!(body.get("context_management").is_none());
+        assert!(body["messages"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn discard_diagnostic_names_field_and_dialect_but_no_value() {
+        use crate::config::UpstreamType;
+        use crate::transform::discard_diagnostic_message;
+
+        let msg = discard_diagnostic_message("metadata", UpstreamType::OpenAI);
+        assert!(msg.contains("metadata"));
+        assert!(msg.contains("openai"));
+        assert!(msg.contains("discarded"));
+        // The helper receives only the field name: no metadata value can ever appear.
+        assert!(!msg.contains("user-secret-123"));
+    }
 }
