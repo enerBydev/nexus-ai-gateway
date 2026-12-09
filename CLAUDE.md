@@ -220,7 +220,7 @@ Hooks are in `scripts/hooks/` (portable, not in `.git/hooks/`):
 - **pre-commit**: `cargo fmt --check`
 - **commit-msg**: Conventional commits format validation
 - **pre-push**: Version sync + `cargo test` + `cargo clippy` + `cargo audit` (main branch only)
-- **post-merge**: Auto-rebuild + install + restart systemd service (main branch only, version change detected)
+- **post-merge**: Notice only (main branch) — never builds, installs or restarts; deploy explicitly with `task service-install` or `./scripts/deploy.sh`
 
 Setup: `task setup-hooks` or `bash scripts/setup-hooks.sh`
 

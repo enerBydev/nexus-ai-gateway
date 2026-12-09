@@ -8,6 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DAEMON_SCRIPT="${SCRIPT_DIR}/scripts/nexus-git-sync.sh"
 PRE_PUSH_HOOK="${SCRIPT_DIR}/scripts/hooks/pre-push"
+POST_MERGE_HOOK="${SCRIPT_DIR}/scripts/hooks/post-merge"
 
 PASS=0
 FAIL=0
@@ -146,13 +147,12 @@ else
     fail "REMOTE is not origin"
 fi
 
-# Test 7.6: POST_MERGE_HOOK points to existing file
-POST_MERGE_HOOK_RAW=$(grep "POST_MERGE_HOOK=" "$DAEMON_SCRIPT" | head -1 | cut -d= -f2- | tr -d '"')
-POST_MERGE_HOOK_PATH="${SCRIPT_DIR}/${POST_MERGE_HOOK_RAW}"
-if [ -f "$POST_MERGE_HOOK_PATH" ]; then
-    pass "POST_MERGE_HOOK points to existing file"
+# Test 7.6: Daemon is pull-only (never builds/installs/deploys the gateway)
+# It may start ITS OWN sync service; that is not a gateway deploy.
+if ! grep -Eq "POST_MERGE_HOOK|cargo (build|install)|install -m" "$DAEMON_SCRIPT"; then
+    pass "Daemon is pull-only (no build/install/deploy)"
 else
-    fail "POST_MERGE_HOOK does not point to existing file"
+    fail "Daemon contains gateway deploy commands"
 fi
 
 # Test 8: cmd_sync() Logic Tests
@@ -229,6 +229,13 @@ if grep -q "trap.*SIGINT.*SIGTERM" "$DAEMON_SCRIPT"; then
     pass "Script contains SIGINT SIGTERM trap"
 else
     fail "Script does not contain SIGINT SIGTERM trap"
+fi
+
+# Test 10.5: post-merge hook is notice-only (never deploys)
+if ! grep -Eq "cargo (build|install)|systemctl --user (restart|start)|install -m" "$POST_MERGE_HOOK"; then
+    pass "post-merge hook is notice-only (no build/install/restart)"
+else
+    fail "post-merge hook contains deploy commands"
 fi
 
 # Test 11: Integration with pre-push auto-sync

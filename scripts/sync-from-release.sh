@@ -3,12 +3,10 @@
 #
 # Why this exists
 # ---------------
-# The post-merge git hook only rebuilds+installs when (a) you are ON the main branch
-# AND (b) a `git pull` brings a version change. The CI auto-version job bumps VERSION
-# in a separate "[skip ci]" commit AFTER the feature merge, so that bump is frequently
-# fetched while you are on a feature branch (or via a plain `git fetch`) — the hook
-# never fires and the installed binary lags the published Release (e.g. prod 0.21.0 vs
-# Release 0.21.1).
+# The post-merge git hook is notice-only (it never deploys), so nothing reconciles
+# the installed binary automatically. The CI auto-version job bumps VERSION in a
+# separate "[skip ci]" commit AFTER the feature merge, so the installed binary can
+# lag the published Release (e.g. prod 0.21.0 vs Release 0.21.1).
 #
 # This script reconciles the installed binary to the latest Release, independent of the
 # current branch, idempotently. It PREFERS the CI-built Release asset, but that asset is

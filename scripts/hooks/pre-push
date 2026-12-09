@@ -157,11 +157,8 @@ if [ "$remote_ref" = "refs/heads/main" ]; then
 			if git pull --ff-only origin main 2>/dev/null; then
 				NEW_VER=$(cat VERSION 2>/dev/null | tr -d '[:space:]')
 				echo "✅ Auto-sync: local updated to v${NEW_VER} (attempt $i/$MAX_RETRIES)"
-
-				# Trigger post-merge hook for rebuild
-				if [ -x scripts/hooks/post-merge ]; then
-					scripts/hooks/post-merge
-				fi
+				# git pull already runs post-merge (notice-only). Deploying is explicit:
+				#   task service-install
 				SYNCED=true
 				break
 			fi
