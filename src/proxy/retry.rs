@@ -675,9 +675,12 @@ pub(crate) async fn resilient_send(
     }
 }
 
-/// Resilient send for streaming: returns raw reqwest::Response (not parsed).
+/// Resilient send for streaming: returns raw reqwest::Response (not parsed) plus the
+/// circuit-breaker generation it was admitted under.
 /// Same retry logic as resilient_send but returns the response for streaming.
 /// Issue #71: transport errors now enter the retry/fallback pipeline.
+/// COR-20: success is NOT recorded here — the caller records it when the STREAM
+/// completes, so a response whose body breaks mid-stream is not counted as healthy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resilient_send_raw(
     client: &Client,
@@ -686,7 +689,7 @@ pub(crate) async fn resilient_send_raw(
     upstream_name: &str,
     circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     client_headers: &crate::proxy::headers::ClientHeaders,
-) -> ProxyResult<reqwest::Response> {
+) -> ProxyResult<(reqwest::Response, u32)> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
     let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
@@ -864,12 +867,13 @@ pub(crate) async fn resilient_send_raw(
         let status = response.status();
 
         if status.is_success() {
-            cb.record_success(generation).await;
+            // COR-20: do NOT record success on headers alone. The caller owns the
+            // stream and records the breaker outcome when it completes (or fails).
             OverflowLoopTracker::reset_tracker(&openai_req.model);
             if attempt > 1 {
                 tracing::info!("🔄 Streaming request succeeded on attempt #{}", attempt);
             }
-            return Ok(response);
+            return Ok((response, generation));
         }
 
         let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());

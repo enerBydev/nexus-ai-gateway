@@ -1099,21 +1099,30 @@ mod shutdown_token_tests {
 }
 
 #[cfg(test)]
-mod semaphore_early_release_tests {
+mod semaphore_permit_lifetime_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     #[tokio::test]
-    async fn test_permit_option_take_pattern() {
-        // Verify the Option::take() pattern works for early release
-        let semaphore = tokio::sync::Semaphore::new(1);
-        let permit = semaphore.try_acquire().unwrap();
-        let mut permit_opt: Option<tokio::sync::SemaphorePermit<'_>> = Some(permit);
-        assert!(permit_opt.is_some());
-        // Early release via take()
-        if let Some(p) = permit_opt.take() {
-            drop(p);
-        }
-        assert!(permit_opt.is_none());
-        // After drop, a new permit can be acquired
-        assert!(semaphore.try_acquire().is_ok());
+    async fn permit_is_held_for_the_whole_stream() {
+        // COR-20: a stream keeps its per-model permit until it ends. Releasing it
+        // early (as soon as tokens flowed) let more than `max_concurrent` streams run
+        // at once. While the "stream" holds it, a second request must wait.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), semaphore.clone().acquire_owned())
+                .await
+                .is_err(),
+            "a second stream must wait while the first holds the permit"
+        );
+
+        drop(permit);
+        assert!(
+            semaphore.try_acquire().is_ok(),
+            "the permit is released only when the stream ends"
+        );
     }
 }
 
