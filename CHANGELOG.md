@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.29.1] - 2026-12-10
+
+### Fixed
+- Return Anthropic rejections from count_tokens
+
+---
+
 ## [0.29.0] - 2026-12-10
 
 ### Added
