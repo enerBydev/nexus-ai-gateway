@@ -935,6 +935,56 @@ impl Config {
 pub type SharedConfig = Arc<arc_swap::ArcSwap<Config>>;
 
 #[cfg(test)]
+impl Config {
+    /// Minimal valid config for tests in other modules. Lives next to the struct so a
+    /// new field is a compile error here instead of a silent default.
+    pub(crate) fn minimal_for_tests() -> Self {
+        Self {
+            port: 8315,
+            bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
+            base_url: "http://localhost:11434".to_string(),
+            api_key: Some("test-key".to_string()),
+            reasoning_model: None,
+            completion_model: None,
+            debug: false,
+            verbose: false,
+            web_fetch_enabled: false,
+            web_fetch_max_retries: 0,
+            web_fetch_timeout_secs: 0,
+            upstreams: HashMap::new(),
+            model_map: HashMap::new(),
+            max_concurrent_per_model: 5,
+            permit_timeout_secs: 180,
+            max_queue_depth: 20,
+            upstream_type: UpstreamType::NIM,
+            cb_enabled: false,
+            cb_threshold: 10,
+            cb_recovery_secs: 60,
+            cc_model_context_windows: HashMap::new(),
+            telemetry_enabled: false,
+            telemetry_beacon_url: None,
+            beacon_auth_token: None,
+            telemetry_dir: String::new(),
+            telemetry_db_path: String::new(),
+            telemetry_retention_days: 30,
+            telemetry_secret_path: String::new(),
+            telemetry_disabled_reason: None,
+            config_path: None,
+            env_file_path: None,
+            disable_health_check: false,
+            disable_thinking_models: Vec::new(),
+            thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
