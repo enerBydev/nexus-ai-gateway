@@ -1,5 +1,6 @@
 mod access_control;
 mod auth;
+mod capabilities;
 mod circuit_breaker;
 mod cli;
 mod config;
