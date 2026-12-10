@@ -817,6 +817,19 @@ impl Config {
         format!("{}/v1/chat/completions", upstream.base_url.trim_end_matches('/'))
     }
 
+    /// Native Anthropic Messages endpoint for an upstream (COR-07).
+    ///
+    /// [`Self::get_upstream_url`] is the OpenAI-adapter dialect; an
+    /// `UpstreamType::Anthropic` upstream speaks `/v1/messages` instead.
+    pub fn get_upstream_messages_url(&self, upstream_name: &str) -> String {
+        let upstream = self
+            .upstreams
+            .get(upstream_name)
+            .or_else(|| self.upstreams.get("default"))
+            .expect("default upstream must exist");
+        format!("{}/v1/messages", upstream.base_url.trim_end_matches('/'))
+    }
+
     pub fn get_upstream_key(&self, upstream_name: &str) -> Option<String> {
         self.upstreams
             .get(upstream_name)
@@ -1223,6 +1236,21 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         // "default" upstream has upstream_type=None, returns global
         assert_eq!(config.get_upstream_type("default"), UpstreamType::NIM);
+    }
+
+    #[test]
+    fn test_get_upstream_messages_url_is_native() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_BIGMODEL_BASE_URL".to_string(), "http://bigmodel:11434/".to_string());
+        map.insert("UPSTREAM_BIGMODEL_TYPE".to_string(), "anthropic".to_string());
+        let config = Config::from_map(&map).unwrap();
+        // Trailing slash is trimmed, and the path is the native Messages one.
+        assert_eq!(
+            config.get_upstream_messages_url("bigmodel"),
+            "http://bigmodel:11434/v1/messages"
+        );
+        // Unknown upstream falls back to default, exactly like get_upstream_url.
+        assert!(config.get_upstream_messages_url("unknown").ends_with("/v1/messages"));
     }
 
     #[test]

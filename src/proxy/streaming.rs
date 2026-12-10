@@ -247,7 +247,9 @@ async fn record_stream_breaker_outcome(
 /// COR-20: keep a per-model permit alive exactly as long as the wrapped stream.
 /// Extracted so the lifetime invariant is testable without a full request: the permit
 /// is released when the stream ends, errors, or is dropped by the client — never early.
-fn hold_permit_for_stream<S>(
+/// COR-07 reuses it for the native Anthropic relay so both stream paths share one
+/// permit-lifetime implementation.
+pub(crate) fn hold_permit_for_stream<S>(
     stream: S,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> impl Stream<Item = S::Item> + Send
