@@ -200,13 +200,14 @@ impl Config {
     /// and Vault Agent, which all expose secrets as files.
     ///
     /// Empty files and read errors warn and fall through (never abort — another source
-    /// may cover). Uses `eprintln!` because config is built before the tracing subscriber
-    /// exists (lesson from #78), and never logs the secret itself — only the path.
+    /// may cover). Warnings go through [`crate::diag`] because config is built before the
+    /// tracing subscriber exists (lesson from #78), and never include the secret itself
+    /// — only the path.
     fn resolve_secret(direct: Option<String>, file_path: Option<String>) -> Option<String> {
         if let Some(v) = direct.filter(|s| !s.is_empty()) {
             if file_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-                eprintln!(
-                    "[WARN] both a direct secret and its *_FILE were set; using the direct value"
+                crate::diag::warn(
+                    "both a direct secret and its *_FILE were set; using the direct value",
                 );
             }
             return Some(v);
@@ -216,14 +217,14 @@ impl Config {
             Ok(content) => {
                 let secret = content.trim().to_string();
                 if secret.is_empty() {
-                    eprintln!("[WARN] secret file '{path}' is empty; ignoring");
+                    crate::diag::warn(format!("secret file '{path}' is empty; ignoring"));
                     None
                 } else {
                     Some(secret)
                 }
             }
             Err(e) => {
-                eprintln!("[WARN] could not read secret file '{path}': {e}");
+                crate::diag::warn(format!("could not read secret file '{path}': {e}"));
                 None
             }
         }
@@ -232,17 +233,16 @@ impl Config {
     /// Validate and normalize a bind address (Issue #78).
     /// Parses the value as an `IpAddr`; on failure warns and falls back to the safe
     /// loopback default `127.0.0.1` (parse, don't validate).
-    /// Uses `eprintln!` (not `tracing`) because this runs during config construction,
-    /// before the tracing subscriber is initialized — otherwise the warning is lost.
+    /// Warnings go through [`crate::diag`] because this can run during config
+    /// construction, before the tracing subscriber is initialized.
     pub(crate) fn normalize_bind_addr(raw: &str) -> String {
         let trimmed = raw.trim();
         match trimmed.parse::<std::net::IpAddr>() {
             Ok(_) => trimmed.to_string(),
             Err(_) => {
-                eprintln!(
-                    "[WARN] Invalid BIND_ADDR='{}' is not a valid IP address; falling back to 127.0.0.1 (loopback-only).",
-                    trimmed
-                );
+                crate::diag::warn(format!(
+                    "Invalid BIND_ADDR='{trimmed}' is not a valid IP address; falling back to 127.0.0.1 (loopback-only)."
+                ));
                 "127.0.0.1".to_string()
             }
         }
@@ -264,12 +264,12 @@ impl Config {
     /// present without `BIND_ADDR`, warn the operator (it never controlled the bind).
     fn resolve_bind_addr(bind_addr_raw: Option<String>, host_raw: Option<String>) -> String {
         if bind_addr_raw.is_none() && host_raw.is_some() {
-            // eprintln! (not tracing): emitted during config construction, before the
+            // Deferred diagnostic: emitted during config construction, before the
             // tracing subscriber exists. OSS users migrating with HOST set must see this.
-            eprintln!(
-                "[WARN] HOST is deprecated and ignored; it never controlled the listener. \
+            crate::diag::warn(
+                "HOST is deprecated and ignored; it never controlled the listener. \
                  Use BIND_ADDR instead (defaulting to 127.0.0.1). \
-                 Set BIND_ADDR=0.0.0.0 to expose on all interfaces."
+                 Set BIND_ADDR=0.0.0.0 to expose on all interfaces.",
             );
         }
         match bind_addr_raw {
@@ -292,22 +292,22 @@ impl Config {
                     Ok(limit) if limit > 0 => {
                         map.insert(model.trim().to_string(), limit);
                     }
-                    Ok(_) => tracing::warn!(
+                    Ok(_) => crate::diag::warn(format!(
                         "CC_MODEL_CONTEXT_WINDOWS: ignoring non-positive limit for '{}'",
                         model.trim()
-                    ),
-                    Err(e) => tracing::warn!(
+                    )),
+                    Err(e) => crate::diag::warn(format!(
                         "CC_MODEL_CONTEXT_WINDOWS: invalid number '{}' for '{}': {}",
                         limit_str.trim(),
                         model.trim(),
                         e
-                    ),
+                    )),
                 }
             } else {
-                tracing::warn!(
+                crate::diag::warn(format!(
                     "CC_MODEL_CONTEXT_WINDOWS: malformed entry '{}' (expected 'model:tokens')",
                     entry
-                );
+                ));
             }
         }
         map
@@ -367,11 +367,11 @@ impl Config {
             .unwrap_or(false);
 
         if base_url.ends_with("/v1") {
-            eprintln!("[WARN] WARNING: UPSTREAM_BASE_URL ends with '/v1'");
-            eprintln!("   This will result in URLs like: {}/v1/chat/completions", base_url);
-            eprintln!("   Consider removing '/v1' from UPSTREAM_BASE_URL");
-            eprintln!("   Correct: https://openrouter.ai/api");
-            eprintln!("   Wrong:   https://openrouter.ai/api/v1");
+            crate::diag::warn(format!(
+                "UPSTREAM_BASE_URL ends with '/v1': this will result in URLs like {}/v1/chat/completions. \
+                 Consider removing '/v1' (correct: https://openrouter.ai/api, wrong: https://openrouter.ai/api/v1).",
+                base_url
+            ));
         }
 
         let web_fetch_enabled = Self::get_from_map(data, "WEB_FETCH_ENABLED")
@@ -457,7 +457,7 @@ impl Config {
                             type_key
                         );
                     } else {
-                        tracing::warn!("[WARN] Invalid {}: '{}'", type_key, type_val);
+                        crate::diag::warn(format!("Invalid {}: '{}'", type_key, type_val));
                     }
                 }
             }
@@ -517,10 +517,10 @@ impl Config {
             Some(val) => match val.parse::<UpstreamType>() {
                 Ok(t) => t,
                 Err(_) => {
-                    tracing::warn!(
+                    crate::diag::warn(format!(
                         "Invalid NEXUS_UPSTREAM_TYPE='{}' — valid values are: anthropic, nim, openai, openrouter. Defaulting to nim.",
                         val
-                    );
+                    ));
                     UpstreamType::NIM
                 }
             },
@@ -635,16 +635,16 @@ impl Config {
             if route.upstream_name != "default" {
                 if let Some(upstream) = upstreams.get(&route.upstream_name) {
                     if upstream.upstream_type.is_none() {
-                        tracing::warn!(
-                        "[WARN] Model '{}' routes to upstream '{}' but no UPSTREAM_{}_TYPE configured — using global type '{}'",
-                        model_id, route.upstream_name, route.upstream_name.to_uppercase(), upstream_type
-                    );
+                        crate::diag::warn(format!(
+                            "Model '{}' routes to upstream '{}' but no UPSTREAM_{}_TYPE configured — using global type '{}'",
+                            model_id, route.upstream_name, route.upstream_name.to_uppercase(), upstream_type
+                        ));
                     }
                 } else {
-                    tracing::warn!(
-                    "[WARN] Model '{}' routes to upstream '{}' which is not configured — will fall back to 'default'",
-                    model_id, route.upstream_name
-                );
+                    crate::diag::warn(format!(
+                        "Model '{}' routes to upstream '{}' which is not configured — will fall back to 'default'",
+                        model_id, route.upstream_name
+                    ));
                 }
             }
         }
@@ -698,7 +698,7 @@ impl Config {
             if path.exists() && dotenvy::from_path(&path).is_ok() {
                 return Some(path);
             }
-            eprintln!("[WARN] WARNING: Custom config file not found: {}", path.display());
+            crate::diag::warn(format!("Custom config file not found: {}", path.display()));
         }
 
         if let Ok(path) = dotenvy::dotenv() {
@@ -1575,5 +1575,39 @@ mod tests {
         assert_eq!(after.port, 9001, "the previous complete config stays active");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_bind_addr_warning_is_buffered_for_later() {
+        // COR-27: warnings emitted while building config must not be lost before
+        // the tracing subscriber exists; they are buffered and flushed after init.
+        let _ = crate::diag::take_buffered(); // start from an empty thread buffer
+        let mut map = make_test_map();
+        map.insert("BIND_ADDR".to_string(), "not-an-ip".to_string());
+
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.bind_addr, "127.0.0.1");
+
+        let buffered = crate::diag::take_buffered();
+        assert!(
+            buffered.iter().any(|message| message.contains("Invalid BIND_ADDR")),
+            "warning must be buffered, got {buffered:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_upstream_type_warning_is_buffered() {
+        let _ = crate::diag::take_buffered();
+        let mut map = make_test_map();
+        map.insert("NEXUS_UPSTREAM_TYPE".to_string(), "bogus".to_string());
+
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.upstream_type, UpstreamType::NIM);
+
+        let buffered = crate::diag::take_buffered();
+        assert!(
+            buffered.iter().any(|message| message.contains("Invalid NEXUS_UPSTREAM_TYPE")),
+            "warning must be buffered, got {buffered:?}"
+        );
     }
 }

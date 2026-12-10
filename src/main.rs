@@ -4,6 +4,7 @@ mod circuit_breaker;
 mod cli;
 mod config;
 mod config_cmd;
+mod diag;
 mod error;
 mod health;
 mod models;
@@ -114,11 +115,17 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             Command::Setup { quick } => {
-                setup::run_setup(quick, cli.config)?;
+                let result = setup::run_setup(quick, cli.config);
+                // COR-27: no tracing subscriber in subcommands — flush to stderr.
+                crate::diag::flush();
+                result?;
                 return Ok(());
             }
             Command::Config { action } => {
-                config_cmd::handle_config(action, cli.config)?;
+                let result = config_cmd::handle_config(action, cli.config);
+                // COR-27: no tracing subscriber in subcommands — flush to stderr.
+                crate::diag::flush();
+                result?;
                 return Ok(());
             }
         }
@@ -225,6 +232,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    // COR-27: configuration warnings were buffered before the subscriber
+    // existed; emit them now (later ones go straight to tracing).
+    crate::diag::flush();
 
     // Issue #70: Log config source attribution (tracing must be initialized first)
     config.log_config_sources();
