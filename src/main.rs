@@ -439,7 +439,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             post(proxy::proxy_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes)),
         )
-        .route("/v1/messages/count_tokens", post(count_tokens_handler));
+        .merge(count_tokens_router(max_request_body_bytes));
     if let Some(token) = client_auth_token {
         tracing::info!("Client authentication: enabled for /v1/messages");
         messages =
@@ -915,15 +915,24 @@ async fn shutdown_signal() {
     tracing::info!("🔄 Draining {} active connections...", active);
 }
 
+/// `/v1/messages/count_tokens` with the same body limit and Anthropic-shaped
+/// rejections as the main proxy route.
+fn count_tokens_router(max_request_body_bytes: usize) -> Router {
+    Router::new()
+        .route("/v1/messages/count_tokens", post(count_tokens_handler))
+        .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes))
+}
+
 /// Phase 12.2: Token count estimation endpoint
 /// v7.0: Delegates to tokenizer module (tiktoken cl100k_base, ~95% accuracy)
 async fn count_tokens_handler(
-    axum::Json(req): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
+    req: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<axum::Json<serde_json::Value>, crate::error::ProxyError> {
+    let axum::Json(req) = req.map_err(crate::error::json_rejection_to_proxy_error)?;
     let input_tokens = tokenizer::estimate_input_tokens(&req);
-    axum::Json(serde_json::json!({
+    Ok(axum::Json(serde_json::json!({
         "input_tokens": input_tokens
-    }))
+    })))
 }
 
 fn handle_scan(env: bool, launcher: bool, check: bool) -> anyhow::Result<()> {
@@ -1159,5 +1168,61 @@ mod panic_report_tests {
         let out = format_panic_report("src/foo.rs:10:5", "boom", None);
         assert_eq!(out, "[PANIC] NEXUS panicked at src/foo.rs:10:5: boom");
         assert!(!out.contains("backtrace"), "should have no backtrace section: {out}");
+    }
+}
+
+#[cfg(test)]
+mod count_tokens_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn post_json(limit: usize, body: &str) -> (StatusCode, serde_json::Value) {
+        let response = count_tokens_router(limit)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages/count_tokens")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        (status, serde_json::from_slice(&bytes).expect("JSON body"))
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_anthropic_400() {
+        let (status, body) = post_json(1024, "{not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_anthropic_413() {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}]}}"#,
+            "x".repeat(256)
+        );
+        let (status, parsed) = post_json(64, &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "request_too_large");
+    }
+
+    #[tokio::test]
+    async fn valid_request_returns_estimate() {
+        let (status, body) = post_json(
+            1024,
+            r#"{"model":"m","messages":[{"role":"user","content":"hello world"}],"max_tokens":10}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["input_tokens"].as_u64().unwrap_or(0) > 0, "{body}");
     }
 }
