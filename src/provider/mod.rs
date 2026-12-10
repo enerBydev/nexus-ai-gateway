@@ -15,8 +15,6 @@
 //! This module is a skeleton: the handler still uses the legacy `transform` +
 //! `retry` path. See `design/COR-07-provider-trait.md` for the migration plan.
 
-#![allow(dead_code)] // Skeleton: wired into the handler by the COR-07 integration front.
-
 pub mod anthropic;
 pub mod openai_compat;
 pub mod router;
@@ -62,6 +60,7 @@ impl TargetKey {
     ///
     /// `model` may itself contain `:`, so this string is a label/key, not a
     /// parseable encoding.
+    #[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
     pub fn permit_key(&self) -> String {
         format!("{}:{}", self.upstream, self.model)
     }
@@ -79,6 +78,7 @@ impl fmt::Display for TargetKey {
 
 /// Wire dialect a provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum Dialect {
     /// OpenAI Chat Completions (`/v1/chat/completions`).
     OpenAiChat,
@@ -88,6 +88,7 @@ pub enum Dialect {
 
 /// How a provider authenticates a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum AuthStyle {
     /// `Authorization: Bearer <key>` (NIM, OpenAI, OpenRouter, and the current
     /// Anthropic-typed upstreams, which are still posted to a chat-completions URL).
@@ -98,6 +99,7 @@ pub enum AuthStyle {
 
 /// Provider-level facts plus the COR-24 registry values for one model.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct ProviderCapabilities {
     pub dialect: Dialect,
     pub auth: AuthStyle,
@@ -153,6 +155,7 @@ impl fmt::Debug for Credentials<'_> {
 ///
 /// Providers translate it; they never re-resolve the mechanism from config.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct ThinkingRequest {
     /// How this target accepts a reasoning hint (COR-09/COR-18).
     pub mechanism: crate::config::ThinkingMechanism,
@@ -168,6 +171,7 @@ pub struct ThinkingRequest {
 
 impl ThinkingRequest {
     /// Effort to send for `model`, or `None`. Exact registry only.
+    #[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
     pub fn resolve_effort(&self, model: &str) -> Option<String> {
         self.policy.resolve(
             crate::reasoning::activation::supported_effort_levels(model),
@@ -179,6 +183,7 @@ impl ThinkingRequest {
 /// Everything a provider needs for one attempt: the portable IR plus the resolved
 /// routing and reasoning decisions.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct CanonicalRequest {
     pub ir: IrRequest,
     pub target: TargetKey,
@@ -191,6 +196,7 @@ pub struct CanonicalRequest {
 
 impl CanonicalRequest {
     /// The output budget to encode: the pre-check clamp wins over the client value.
+    #[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
     pub fn effective_max_tokens(&self) -> u32 {
         self.max_output_tokens.unwrap_or(self.ir.max_tokens)
     }
@@ -198,6 +204,7 @@ impl CanonicalRequest {
 
 /// Encoded wire body plus every construct the dialect could not represent.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct CanonicalPayload {
     pub body: serde_json::Value,
     /// Explicit losses (COR-25): nothing is dropped silently by an adapter.
@@ -209,6 +216,7 @@ pub struct CanonicalPayload {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Raw upstream HTTP response, before dialect decoding.
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct UpstreamResponse {
     pub status: u16,
     pub headers: HeaderMap,
@@ -227,12 +235,14 @@ impl fmt::Debug for UpstreamResponse {
 
 /// Response body: buffered for non-streaming, incremental for streaming. One decoder
 /// handles both, so providers do not grow two paths.
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum UpstreamBody {
     Buffered(Bytes),
     Streaming(BoxStream<'static, Result<Bytes, reqwest::Error>>),
 }
 
 impl UpstreamBody {
+    #[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
     pub fn kind(&self) -> &'static str {
         match self {
             UpstreamBody::Buffered(_) => "buffered",
@@ -249,6 +259,7 @@ impl fmt::Debug for UpstreamBody {
 
 /// One openable content block in the canonical stream.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum CanonicalBlock {
     Text,
     Thinking,
@@ -257,6 +268,7 @@ pub enum CanonicalBlock {
 
 /// Incremental content inside the open block.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum CanonicalDelta {
     Text(String),
     Thinking(String),
@@ -267,6 +279,7 @@ pub enum CanonicalDelta {
 /// Provider-neutral stream events. The Anthropic emitter (still in
 /// `proxy::streaming`) is the only consumer that turns these into CC-visible SSE.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum CanonicalEvent {
     MessageStart {
         usage: IrUsage,
@@ -303,6 +316,7 @@ pub enum CanonicalEvent {
 /// Failure of one provider operation (not an HTTP error response, which is
 /// returned as `Ok(UpstreamResponse)` and classified by the router).
 #[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub enum ProviderError {
     #[error("unsupported by this provider: {0}")]
     Unsupported(String),
@@ -320,6 +334,7 @@ pub enum ProviderError {
 
 /// COR-24 registry values for `(provider, model)`, with an explicit unknown entry:
 /// an absent catalog row is "unknown", never an invented number.
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub(crate) fn registered_model_capabilities(
     provider: UpstreamType,
     model: &str,
@@ -355,6 +370,7 @@ pub(crate) fn classify_shared(status: u16, body: &str) -> ErrorClass {
 ///   canonical stream with [`CanonicalEvent::MessageStop`] (even on a truncated
 ///   upstream stream) or yield an `Err`.
 /// - Never log or store API keys.
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub trait UpstreamProvider: Send + Sync {
     /// Stable provider kind, e.g. `"openai_compat"` / `"anthropic"`.
     fn id(&self) -> &'static str;
@@ -396,10 +412,12 @@ pub trait UpstreamProvider: Send + Sync {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// One provider per configured upstream, resolved from the generic COR-17 registry.
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 pub struct ProviderRegistry {
     providers: std::collections::HashMap<String, std::sync::Arc<dyn UpstreamProvider>>,
 }
 
+#[allow(dead_code)] // Executor surface: the live handler drives only endpoint/auth/classify today.
 impl ProviderRegistry {
     /// Build a provider for every registered upstream. `default` always exists.
     pub fn from_config(config: &Config, client: reqwest::Client) -> Self {

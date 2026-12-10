@@ -34,9 +34,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::error::{ProxyError, ProxyResult};
 use crate::models::anthropic;
-use crate::proxy::classify::{classify_error, delay_with_jitter, ErrorClass};
+use crate::provider::router::AttemptHeaders;
+use crate::provider::{build_provider, Credentials, TargetKey, UpstreamProvider};
+use crate::proxy::classify::{delay_with_jitter, ErrorClass};
 use crate::proxy::concurrency::{acquire_model_permit, insert_ratelimit_headers, ModelSemaphores};
-use crate::proxy::error_types::parse_upstream_error;
 use crate::proxy::headers::ClientHeaders;
 use crate::proxy::retry::{
     first_byte_retry_delay_ms, first_byte_timeout_secs, resolve_chunk_timeout, MAX_SSE_BUFFER,
@@ -68,23 +69,26 @@ pub(crate) fn prepare_request_body(raw: &[u8], target_model: &str) -> ProxyResul
     Ok(value)
 }
 
-/// Headers for a native Anthropic upstream. Returns pairs so the exact set is
-/// testable without a reqwest builder.
+/// Headers for a native Anthropic upstream.
 ///
-/// Native Messages auth is `x-api-key`; `Authorization: Bearer` is deliberately
-/// absent. `anthropic-beta` merges client betas with the proxy minimum.
-pub(crate) fn upstream_headers(
+/// Kept as a thin, testable projection of the provider's `auth` contract: native
+/// Messages auth is `x-api-key` (never `Authorization: Bearer`), plus
+/// `anthropic-version` and the merged `anthropic-beta`.
+fn upstream_headers(
+    provider: &dyn UpstreamProvider,
     api_key: Option<&str>,
     client: &ClientHeaders,
 ) -> Vec<(String, String)> {
-    let mut headers = vec![
-        ("anthropic-version".to_string(), client.resolve_anthropic_version().to_string()),
-        ("anthropic-beta".to_string(), client.resolve_anthropic_beta()),
-    ];
-    if let Some(key) = api_key {
-        headers.push(("x-api-key".to_string(), key.to_string()));
-    }
-    headers
+    provider
+        .auth(&Credentials::new(api_key).with_anthropic_headers(
+            client.anthropic_beta.as_deref(),
+            client.anthropic_version.as_deref(),
+        ))
+        .iter()
+        .map(|(name, value)| {
+            (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string())
+        })
+        .collect()
 }
 
 /// Re-encode one SSE event. Event names are preserved when present, and
@@ -408,16 +412,19 @@ async fn sleep_or_shutdown(millis: u64) -> ProxyResult<()> {
     }
 }
 
+/// One send loop for the native dialect: the provider owns URL/auth/classification.
+#[allow(clippy::too_many_arguments)] // mirrors the handler's signature style in this crate
 async fn send_with_retry(
     client: &Client,
     config: &Config,
+    provider: &dyn UpstreamProvider,
     upstream_name: &str,
     upstream_model: &str,
     body: &Value,
     client_headers: &ClientHeaders,
     streaming: bool,
 ) -> ProxyResult<SendOutcome> {
-    let url = config.get_upstream_messages_url(upstream_name);
+    let url = provider.endpoint();
     let api_key = config.get_upstream_key(upstream_name);
     let mut attempt: u32 = 0;
     let mut first_byte_stalls: u32 = 0;
@@ -439,7 +446,7 @@ async fn send_with_retry(
         if streaming {
             builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
         }
-        for (name, value) in upstream_headers(api_key.as_deref(), client_headers) {
+        for (name, value) in upstream_headers(provider, api_key.as_deref(), client_headers) {
             builder = builder.header(name, value);
         }
 
@@ -500,8 +507,7 @@ async fn send_with_retry(
 
         let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-        let upstream_err = parse_upstream_error(status.as_u16(), &text);
-        let class = classify_error(&upstream_err);
+        let class = provider.classify_error(status.as_u16(), &text);
         crate::telemetry::metrics::record_upstream_error(
             upstream_model,
             upstream_name,
@@ -677,6 +683,41 @@ pub(crate) fn create_anthropic_relay_stream(
 // Handler
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// COR-24 headers for the native path.
+///
+/// The native path deliberately skips the context pre-check (the upstream owns its
+/// limits and returns a native `invalid_request_error`), but the effective values
+/// still have to be reported: catalog/fallback resolution needs no probe, and CC's
+/// context window is a client-side fact. Provenance is kept honest: an unverified
+/// catalog value is reported as unverified, never as measured.
+fn insert_capability_headers(
+    headers: &mut HeaderMap,
+    config: &Config,
+    upstream_name: &str,
+    target_model: &str,
+    client_model: &str,
+) {
+    let fallback = crate::proxy::discovery::default_context_limit();
+    let effective = crate::capabilities::resolve_context(
+        crate::config::UpstreamType::Anthropic,
+        target_model,
+        None,
+        fallback,
+    );
+    let context_limit = effective.operational_context_window(fallback);
+    let cc_context_window = super::resolve_cc_context_window(client_model, config);
+    let report = crate::capabilities::CapabilityReport::resolve(
+        crate::config::UpstreamType::Anthropic,
+        upstream_name,
+        target_model,
+        context_limit,
+        cc_context_window,
+        effective.context_source,
+    );
+    crate::telemetry::metrics::record_effective_capabilities(&report);
+    report.insert_headers(headers);
+}
+
 /// Native `/v1/messages` passthrough for Anthropic upstreams.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_anthropic_passthrough(
@@ -691,6 +732,22 @@ pub(crate) async fn handle_anthropic_passthrough(
 ) -> ProxyResult<Response> {
     let streaming = original_req.stream.unwrap_or(false);
     let body = prepare_request_body(raw_body, target_model)?;
+
+    // The Anthropic dialect is owned by the provider (endpoint, auth, classification);
+    // the handler only executes it. Built from the reloaded config snapshot, so a base
+    // URL/key change is picked up by the next request without a restart (COR-16).
+    let base_url = config
+        .upstreams
+        .get(upstream_name)
+        .or_else(|| config.upstreams.get("default"))
+        .map(|upstream| upstream.base_url.clone())
+        .unwrap_or_else(|| config.base_url.clone());
+    let provider = build_provider(
+        upstream_name,
+        &base_url,
+        config.get_upstream_type(upstream_name),
+        client.clone(),
+    );
 
     let acquire_result = acquire_model_permit(
         &model_semaphores,
@@ -715,6 +772,7 @@ pub(crate) async fn handle_anthropic_passthrough(
     let outcome = send_with_retry(
         &client,
         &config,
+        provider.as_ref(),
         upstream_name,
         target_model,
         &body,
@@ -749,11 +807,19 @@ pub(crate) async fn handle_anthropic_passthrough(
                 headers.insert("Content-Type", HeaderValue::from_static("text/event-stream"));
                 headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
                 headers.insert("Connection", HeaderValue::from_static("keep-alive"));
-                if let Ok(value) = HeaderValue::from_str(target_model) {
-                    headers.insert("x-nexus-upstream-model", value);
-                }
+                // Single target on this path: 0 skipped targets is the truth. The
+                // multi-target executor that can report more does not exist yet.
+                AttemptHeaders::new(TargetKey::new(upstream_name, target_model))
+                    .insert(&mut headers);
                 copy_upstream_headers(&upstream_headers, &mut headers);
                 insert_ratelimit_headers(&mut headers, available_permits, queue_depth);
+                insert_capability_headers(
+                    &mut headers,
+                    &config,
+                    upstream_name,
+                    target_model,
+                    &original_req.model,
+                );
                 crate::telemetry::metrics::record_upstream_request(
                     target_model,
                     upstream_name,
@@ -770,11 +836,17 @@ pub(crate) async fn handle_anthropic_passthrough(
                 response
                     .headers_mut()
                     .insert("Content-Type", HeaderValue::from_static("application/json"));
-                if let Ok(value) = HeaderValue::from_str(target_model) {
-                    response.headers_mut().insert("x-nexus-upstream-model", value);
-                }
+                AttemptHeaders::new(TargetKey::new(upstream_name, target_model))
+                    .insert(response.headers_mut());
                 copy_upstream_headers(&upstream_headers, response.headers_mut());
                 insert_ratelimit_headers(response.headers_mut(), available_permits, queue_depth);
+                insert_capability_headers(
+                    response.headers_mut(),
+                    &config,
+                    upstream_name,
+                    target_model,
+                    &original_req.model,
+                );
                 crate::telemetry::metrics::record_upstream_request(
                     target_model,
                     upstream_name,

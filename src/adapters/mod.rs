@@ -18,8 +18,13 @@
 //! Dialect-specific adapters live in [`chat`] (OpenAI Chat Completions) and
 //! [`responses`] (OpenAI Responses API).
 
-#![allow(dead_code)] // The vocabulary, matrix and prototype API ARE the deliverable;
-                     // the live proxy wires the pieces it can use safely, incrementally.
+// Deliberate, documented suppression: the vocabulary constants and the fidelity
+// matrix are the exhaustiveness contract the tests enforce, and they stay compiled
+// in release builds as the single source of truth, but only tests read them. The
+// live proxy uses the adapter functions (`record_losses`, `AdapterLoss`,
+// `chat::stop_reason`, `chat::tool_choice_to_chat`, `chat::ChatContent`). The
+// Responses adapter is a pure prototype awaiting `UpstreamType::OpenAIResponses`.
+#![allow(dead_code)]
 
 pub mod chat;
 pub mod responses;

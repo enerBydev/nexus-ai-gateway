@@ -10,8 +10,6 @@
 //! - reading an ordered target list from configuration (today `MODEL_MAP` is 1:1),
 //! - the async execution loop that ties permits + breakers + providers together.
 
-#![allow(dead_code)] // Skeleton: wired into the handler by the COR-07 integration front.
-
 use std::fmt;
 
 use axum::http::{HeaderMap, HeaderValue};
@@ -26,6 +24,7 @@ use crate::proxy::retry::is_fallback_eligible_status;
 
 /// Static routing preferences of one target. Health and latency are runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub struct TargetSpec {
     pub key: TargetKey,
     /// Relative share when targets are otherwise equal (higher = more traffic).
@@ -36,6 +35,7 @@ pub struct TargetSpec {
     pub order: u32,
 }
 
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 impl TargetSpec {
     pub fn new(key: TargetKey, order: u32) -> Self {
         Self { key, weight: 100, cost_rank: 0, order }
@@ -54,6 +54,7 @@ impl TargetSpec {
 
 /// Per-target health at routing time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub enum HealthState {
     /// Circuit closed (or disabled) and last probes succeeded.
     Healthy,
@@ -63,6 +64,7 @@ pub enum HealthState {
     Open,
 }
 
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 impl HealthState {
     fn rank(self) -> u8 {
         match self {
@@ -83,6 +85,7 @@ impl HealthState {
 
 /// A target plus its live signals.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub struct TargetRuntime {
     pub spec: TargetSpec,
     pub health: HealthState,
@@ -93,6 +96,7 @@ pub struct TargetRuntime {
     pub in_flight: u32,
 }
 
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 impl TargetRuntime {
     pub fn new(spec: TargetSpec) -> Self {
         Self { spec, health: HealthState::Healthy, latency_ms: None, in_flight: 0 }
@@ -102,6 +106,7 @@ impl TargetRuntime {
 /// Attempt order: health first (an open breaker goes last, not away: a half-open
 /// probe may still be admitted), then cost, latency (unknown last), weight
 /// (descending) and finally the configured order. Fully deterministic.
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub fn order_targets(targets: &[TargetRuntime]) -> Vec<TargetRuntime> {
     let mut ordered = targets.to_vec();
     ordered.sort_by(|a, b| {
@@ -125,6 +130,7 @@ pub fn order_targets(targets: &[TargetRuntime]) -> Vec<TargetRuntime> {
 ///
 /// The model part is everything after the FIRST colon, so model ids containing
 /// `:` survive (same rule as COR-05 for `MODEL_MAP`). Not read by `Config` yet.
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub fn parse_target_list(raw: &str) -> Vec<TargetKey> {
     raw.split(',')
         .filter_map(|entry| {
@@ -185,6 +191,7 @@ impl AttemptHeaders {
 
 /// What the executor should do after one failed attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub enum RouteAction {
     /// Retry the same target after a backoff (jitter applied by the executor).
     RetrySameTarget { base_delay_ms: u64 },
@@ -194,6 +201,7 @@ pub enum RouteAction {
     GiveUp,
 }
 
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 impl fmt::Display for RouteAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -214,6 +222,7 @@ impl fmt::Display for RouteAction {
 /// - fixable classes retry to clamp/correct, then give up (a different target cannot
 ///   fix a malformed request),
 /// - auth / bad-request / overflow never fall back: another target cannot fix them.
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub fn decide_after_failure(
     status: u16,
     class: &ErrorClass,
@@ -245,6 +254,7 @@ pub fn decide_after_failure(
 }
 
 /// An open circuit breaker is an availability signal: skip to the next target.
+#[allow(dead_code)] // Multi-target executor surface: MODEL_TARGETS is not read by Config yet.
 pub fn decide_on_open_breaker(has_next_target: bool) -> RouteAction {
     if has_next_target {
         RouteAction::TryNextTarget

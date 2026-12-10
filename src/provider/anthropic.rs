@@ -17,6 +17,7 @@ use crate::config::UpstreamType;
 use crate::proxy::classify::ErrorClass;
 
 /// Anthropic Messages dialect bound to one named upstream.
+#[allow(dead_code)] // Executor surface: the live passthrough calls endpoint/auth/classify only.
 pub struct AnthropicPassthroughProvider {
     upstream_name: String,
     base_url: String,
@@ -27,6 +28,7 @@ impl AnthropicPassthroughProvider {
         Self { upstream_name: upstream_name.into(), base_url: base_url.into() }
     }
 
+    #[allow(dead_code)] // Executor surface: the live passthrough calls endpoint/auth/classify only.
     fn unsupported<T>(&self, what: &str) -> Result<T, ProviderError> {
         Err(ProviderError::Unsupported(format!(
             "anthropic {what} for upstream '{}' is a separate COR-07 front",

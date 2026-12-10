@@ -186,9 +186,14 @@ fn client_headers(beta: Option<&str>, version: Option<&str>) -> ClientHeaders {
     }
 }
 
+fn anthropic_provider() -> crate::provider::anthropic::AnthropicPassthroughProvider {
+    crate::provider::anthropic::AnthropicPassthroughProvider::new("test", "http://upstream")
+}
+
 #[test]
 fn upstream_headers_are_native() {
     let headers = upstream_headers(
+        &anthropic_provider(),
         Some("sk-ant-test"),
         &client_headers(
             Some("interleaved-thinking-2025-05-14,compact-2026-01-12"),
@@ -211,7 +216,7 @@ fn upstream_headers_are_native() {
 
 #[test]
 fn upstream_headers_default_version_and_minimum_beta() {
-    let headers = upstream_headers(None, &client_headers(None, None));
+    let headers = upstream_headers(&anthropic_provider(), None, &client_headers(None, None));
     let find = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
     assert_eq!(find("anthropic-version"), Some("2023-06-01"));
     assert_eq!(find("anthropic-beta"), Some("prompt-caching-scope-2026-01-05"));

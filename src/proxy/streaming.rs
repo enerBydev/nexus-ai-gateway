@@ -161,7 +161,7 @@ pub(crate) async fn handle_streaming(
         nim_model_name
     );
 
-    let (response, cb_generation) = resilient_send_raw(
+    let (response, cb_generation, fallback_count) = resilient_send_raw(
         &client,
         &config,
         &mut mutable_req,
@@ -191,7 +191,7 @@ pub(crate) async fn handle_streaming(
         context_limit,
         cc_context_window, // Issue #28: resolved dynamically
         _circuit_breaker,
-        cb_model,
+        cb_model.clone(),
         cb_generation,
         shutdown_token,
         config.clone(),
@@ -201,16 +201,15 @@ pub(crate) async fn handle_streaming(
     headers.insert("Content-Type", HeaderValue::from_static("text/event-stream"));
     headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
     headers.insert("Connection", HeaderValue::from_static("keep-alive"));
-    // Issue #75: Expose actual upstream model for operational visibility. CC still sees the
-    // original Claude alias in the response body (model identity preservation is unchanged).
-    if let Ok(val) = HeaderValue::from_str(&nim_model_name) {
-        headers.insert("x-nexus-upstream-model", val);
+    // Issue #75 / COR-07: the router's attempt headers report the target that really
+    // served the request (post-fallback), the skipped-model count and the effort sent.
+    // CC still sees the original Claude alias in the body (model identity preserved).
+    crate::provider::router::AttemptHeaders {
+        target: crate::provider::TargetKey::new(upstream_name, cb_model.clone()),
+        fallback_count: fallback_count as u32,
+        effort_effective: effective_effort.clone(),
     }
-    if let Some(effort) = effective_effort {
-        if let Ok(val) = HeaderValue::from_str(&effort) {
-            headers.insert("x-nexus-effort-effective", val);
-        }
-    }
+    .insert(&mut headers);
     // COR-24: effective context/output values and whether they are verified.
     capability_report.insert_headers(&mut headers);
     // Issue #76: per-upstream-model request metric.

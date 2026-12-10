@@ -14,7 +14,10 @@
 //! `UpstreamType::OpenAIResponses` (provider front) and a `/v1/responses` URL. The
 //! adapter is pure and fully golden-tested so that wiring is a mechanical change.
 
-#![allow(dead_code)] // Pure prototype: fully tested, wired by the provider front.
+// Documented suppression for the whole prototype: every item here is reachable from
+// the golden tests but nothing calls it from the live path. Removing the allow is the
+// acceptance criterion of the wiring change (see design/COR-07-convergence.md).
+#![allow(dead_code)]
 
 use serde_json::{json, Value};
 

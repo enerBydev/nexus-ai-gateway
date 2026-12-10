@@ -28,6 +28,7 @@ use crate::proxy::classify::ErrorClass;
 use crate::proxy::sse::SseParser;
 
 /// One upstream endpoint speaking OpenAI Chat Completions.
+#[allow(dead_code)] // Executor surface: encode/send/decode are not driven by the live handler.
 pub struct OpenAiCompatProvider {
     upstream_name: String,
     base_url: String,
@@ -300,6 +301,7 @@ struct StreamDecoder {
     finished: bool,
 }
 
+#[allow(dead_code)] // Executor surface: encode/send/decode are not driven by the live handler.
 impl StreamDecoder {
     fn ensure_start(&mut self, out: &mut Vec<Result<CanonicalEvent, ProviderError>>) {
         if !self.started {
