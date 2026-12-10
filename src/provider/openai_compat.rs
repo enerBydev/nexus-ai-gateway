@@ -154,6 +154,7 @@ impl UpstreamProvider for OpenAiCompatProvider {
             },
             tools: None,
             tool_choice: None,
+            parallel_tool_calls: None,
             chat_template_kwargs,
             reasoning_effort: effort,
             thinking: None,
@@ -244,11 +245,11 @@ fn decode_buffered(body: &[u8]) -> Vec<Result<CanonicalEvent, ProviderError>> {
         index += 1;
     }
     if let Some(content) = &choice.message.content {
+        // `content` is a string or an array of typed parts on the wire; only the text
+        // survives into the canonical event model (the same lowering the live path uses).
+        let text = crate::adapters::chat::ChatContent::from_value(content).text;
         events.push(Ok(CanonicalEvent::BlockStart { index, block: CanonicalBlock::Text }));
-        events.push(Ok(CanonicalEvent::BlockDelta {
-            index,
-            delta: CanonicalDelta::Text(content.clone()),
-        }));
+        events.push(Ok(CanonicalEvent::BlockDelta { index, delta: CanonicalDelta::Text(text) }));
         events.push(Ok(CanonicalEvent::BlockStop { index }));
         index += 1;
     }
@@ -362,14 +363,18 @@ impl StreamDecoder {
         }
 
         if let Some(content) = &choice.delta.content {
-            if !matches!(self.open.as_ref().map(|open| &open.kind), Some(OpenKind::Text)) {
-                self.open_block(CanonicalBlock::Text, OpenKind::Text, &mut out);
-            }
-            if let Some(open) = self.open.as_ref() {
-                out.push(Ok(CanonicalEvent::BlockDelta {
-                    index: open.index,
-                    delta: CanonicalDelta::Text(content.clone()),
-                }));
+            // A stream delta may also carry typed parts; keep only the text.
+            let text = crate::adapters::chat::ChatContent::from_value(content).text;
+            if !text.is_empty() {
+                if !matches!(self.open.as_ref().map(|open| &open.kind), Some(OpenKind::Text)) {
+                    self.open_block(CanonicalBlock::Text, OpenKind::Text, &mut out);
+                }
+                if let Some(open) = self.open.as_ref() {
+                    out.push(Ok(CanonicalEvent::BlockDelta {
+                        index: open.index,
+                        delta: CanonicalDelta::Text(text),
+                    }));
+                }
             }
         }
 

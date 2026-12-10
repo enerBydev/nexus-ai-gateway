@@ -725,6 +725,7 @@ fn handler_config(base_url: String) -> crate::config::Config {
         thinking_budget_tokens: None,
         max_request_body_bytes: 32 * 1024 * 1024,
         edit_rescue_enabled: false,
+        cors_allowed_origins: Vec::new(),
     }
 }
 
