@@ -39,10 +39,10 @@ cargo run --release -- setup --quick
 ```bash
 # Foreground mode
 cargo run --release
-
-# Or daemon mode
-cargo run --release -- --daemon
 ```
+
+For a long-running background service use the systemd user unit
+(`task service-install`); there is no self-daemonizing mode.
 
 ### Point Claude Code at the Proxy
 
@@ -328,8 +328,8 @@ Resolution priority (highest → lowest):
 | `nexus-ai-gateway config show` | Display current configuration |
 | `nexus-ai-gateway config set KEY VALUE` | Modify a setting |
 | `nexus-ai-gateway config test` | Test connectivity and mappings |
-| `nexus-ai-gateway status` | Check daemon status |
-| `nexus-ai-gateway stop` | Stop running daemon |
+| `nexus-ai-gateway status` | Check if the gateway runs (PID file or systemd unit) |
+| `nexus-ai-gateway stop` | Stop it (PID file first, otherwise the systemd unit) |
 
 ### Global Options
 
@@ -339,7 +339,6 @@ Resolution priority (highest → lowest):
 | `-p, --port <PORT>` | Override port |
 | `-d, --debug` | Enable debug logging |
 | `-v, --verbose` | Enable verbose logging |
-| `--daemon` | Run as background daemon |
 
 ---
 

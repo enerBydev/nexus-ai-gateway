@@ -27,7 +27,6 @@ use axum::{routing::post, Extension, Router};
 use clap::Parser;
 use cli::{Cli, Command};
 use config::{Config, ConfigSource, SharedConfig};
-// use daemonize::Daemonize;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,7 +101,7 @@ fn main() -> anyhow::Result<()> {
         match command {
             Command::Stop { pid_file } => {
                 let pid_file = pid_file.unwrap_or_else(paths::pid_file);
-                stop_daemon(&pid_file)?;
+                stop_gateway(&pid_file)?;
                 return Ok(());
             }
             Command::Status { pid_file } => {
@@ -129,37 +128,6 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
         }
-    }
-
-    // if cli.daemon {
-    //     use std::fs::OpenOptions;
-    //
-    //     let stdout =
-    //         OpenOptions::new().create(true).append(true).open("/tmp/nexus-ai-gateway.log")?;
-    //
-    //     let stderr =
-    //         OpenOptions::new().create(true).append(true).open("/tmp/nexus-ai-gateway.log")?;
-    //
-    //     let daemonize = Daemonize::new()
-    //         .pid_file(&cli.pid_file)
-    //         .working_directory(std::env::current_dir()?)
-    //         .stdout(stdout)
-    //         .stderr(stderr)
-    //         .umask(0o027);
-    //
-    //     match daemonize.start() {
-    //         Ok(_) => {}
-    //         Err(e) => {
-    //             eprintln!("[FAIL] Failed to daemonize: {}", e);
-    //             std::process::exit(1);
-    //         }
-    //     }
-    // }
-
-    // Temporarily disabled daemon mode
-    if cli.daemon {
-        eprintln!("[WARN] Daemon mode temporarily disabled (daemonize crate unmaintained - RUSTSEC-2025-0069). Use systemd service instead.");
-        std::process::exit(1);
     }
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -1008,100 +976,150 @@ fn handle_scan(env: bool, launcher: bool, check: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn stop_daemon(pid_file: &std::path::Path) -> anyhow::Result<()> {
-    if !pid_file.exists() {
-        eprintln!("[FAIL] PID file not found: {}", pid_file.display());
-        eprintln!(" Daemon is not running or PID file was removed");
-        std::process::exit(1);
-    }
+/// systemd user unit used for deployments (`scripts/nexus-ai-gateway.service`).
+const SYSTEMD_UNIT: &str = "nexus-ai-gateway";
 
-    let pid_str = std::fs::read_to_string(pid_file)?;
-    let pid: i32 =
-        pid_str.trim().parse().map_err(|_| anyhow::anyhow!("Invalid PID in file: {}", pid_str))?;
-
-    #[cfg(unix)]
-    {
-        use std::process::Command;
-        let output = Command::new("kill").arg(pid.to_string()).output()?;
-
-        if !output.status.success() {
-            eprintln!("[FAIL] Failed to stop daemon (PID: {})", pid);
-            eprintln!(" Process may have already exited");
-            std::fs::remove_file(pid_file)?;
-            std::process::exit(1);
-        }
-
-        // S10: Wait for the daemon to exit gracefully (up to 30s)
-        // This allows the daemon to drain active connections before we clean up
-        eprintln!("⏳ Waiting for daemon (PID: {}) to drain...", pid);
-        let start = std::time::Instant::now();
-        let max_wait = std::time::Duration::from_secs(30);
-        loop {
-            let still_running = std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !still_running {
-                eprintln!(
-                    "[OK] Daemon stopped gracefully (PID: {}, elapsed: {:.1}s)",
-                    pid,
-                    start.elapsed().as_secs_f64()
-                );
-                break;
-            }
-            if start.elapsed() > max_wait {
-                eprintln!("[WARN] Daemon did not exit after 30s — sending SIGKILL...");
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        std::fs::remove_file(pid_file)?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        eprintln!("[FAIL] Daemon stop is only supported on Unix systems");
-        std::process::exit(1);
-    }
-
-    Ok(())
+/// Whether the systemd user unit is active. `None` when systemctl cannot run
+/// (not installed, no user manager) so callers never mistake "unknown" for "inactive".
+fn systemd_unit_active() -> Option<bool> {
+    let status = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", SYSTEMD_UNIT])
+        .status()
+        .ok()?;
+    Some(status.success())
 }
 
-fn check_status(pid_file: &std::path::Path) -> anyhow::Result<()> {
-    if !pid_file.exists() {
-        eprintln!("[FAIL] Daemon is not running");
-        eprintln!(" PID file not found: {}", pid_file.display());
-        std::process::exit(1);
+/// Ask systemd to stop the unit. `None` when systemctl cannot run.
+fn systemd_stop_unit() -> Option<bool> {
+    std::process::Command::new("systemctl")
+        .args(["--user", "stop", SYSTEMD_UNIT])
+        .status()
+        .ok()
+        .map(|status| status.success())
+}
+
+/// Read and sanity-check a PID file. PID 0/1 are rejected: they are init (or
+/// the whole process group) and must never be signalled.
+#[cfg(unix)]
+fn read_pid_file(pid_file: &std::path::Path) -> anyhow::Result<i32> {
+    let raw = std::fs::read_to_string(pid_file)?;
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid PID in {}: {:?}", pid_file.display(), raw.trim()))?;
+    if pid <= 1 {
+        anyhow::bail!("Refusing PID {} from {} (not a gateway process)", pid, pid_file.display());
+    }
+    Ok(pid)
+}
+
+/// Whether a process with this PID exists (`kill -0`, unprivileged).
+#[cfg(unix)]
+fn pid_is_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Stop the gateway: the PID file first (graceful drain, then SIGKILL after
+/// 30s), otherwise the systemd user unit. Never pretends something was stopped.
+#[cfg(unix)]
+fn stop_gateway(pid_file: &std::path::Path) -> anyhow::Result<()> {
+    if pid_file.exists() {
+        let pid = read_pid_file(pid_file)?;
+        if pid_is_alive(pid) {
+            let term = std::process::Command::new("kill").arg(pid.to_string()).status()?;
+            if !term.success() {
+                anyhow::bail!("Failed to signal PID {pid}; process may have already exited");
+            }
+            // S10: wait for a graceful drain (up to 30s) before cleaning up.
+            eprintln!("Waiting for gateway (PID: {pid}) to drain...");
+            let start = std::time::Instant::now();
+            let max_wait = std::time::Duration::from_secs(30);
+            while pid_is_alive(pid) {
+                if start.elapsed() > max_wait {
+                    eprintln!("[WARN] Gateway did not exit after 30s - sending SIGKILL...");
+                    let _ =
+                        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            std::fs::remove_file(pid_file)?;
+            println!(
+                "[OK] Gateway stopped (PID: {pid}, elapsed: {:.1}s)",
+                start.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "[WARN] Stale PID file: {} (PID {pid} is not running); removing it",
+            pid_file.display()
+        );
+        let _ = std::fs::remove_file(pid_file);
+    } else {
+        eprintln!("[INFO] No PID file at {}", pid_file.display());
     }
 
-    let pid_str = std::fs::read_to_string(pid_file)?;
-    let pid: i32 =
-        pid_str.trim().parse().map_err(|_| anyhow::anyhow!("Invalid PID in file: {}", pid_str))?;
-
-    #[cfg(unix)]
-    {
-        use std::process::Command;
-        let output = Command::new("ps").arg("-p").arg(pid.to_string()).output()?;
-
-        if output.status.success() {
-            eprintln!("[OK] Daemon is running (PID: {})", pid);
-            eprintln!(" PID file: {}", pid_file.display());
-        } else {
-            eprintln!("[FAIL] Daemon is not running");
-            eprintln!(" Stale PID file found: {} (PID: {})", pid_file.display(), pid);
-            std::process::exit(1);
+    match systemd_unit_active() {
+        Some(true) => match systemd_stop_unit() {
+            Some(true) => {
+                println!("[OK] Stopped systemd user unit {SYSTEMD_UNIT}");
+                Ok(())
+            }
+            _ => anyhow::bail!("systemd unit {SYSTEMD_UNIT} is active but could not be stopped"),
+        },
+        Some(false) => anyhow::bail!(
+            "Gateway is not running (no live PID file; systemd unit {SYSTEMD_UNIT} is inactive)"
+        ),
+        None => {
+            anyhow::bail!("Gateway is not running (no live PID file; systemctl is not available)")
         }
     }
+}
 
-    #[cfg(not(unix))]
-    {
-        eprintln!("[FAIL] Daemon status check is only supported on Unix systems");
-        std::process::exit(1);
+#[cfg(not(unix))]
+fn stop_gateway(_pid_file: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("stop is only supported on Unix systems")
+}
+
+/// Report whether the gateway is running, from the PID file or systemd.
+#[cfg(unix)]
+fn check_status(pid_file: &std::path::Path) -> anyhow::Result<()> {
+    if pid_file.exists() {
+        let pid = read_pid_file(pid_file)?;
+        if pid_is_alive(pid) {
+            println!("[OK] Gateway is running (PID: {pid})");
+            println!(" PID file: {}", pid_file.display());
+            return Ok(());
+        }
+        eprintln!("[WARN] Stale PID file: {} (PID {pid} is not running)", pid_file.display());
+    } else {
+        eprintln!("[INFO] No PID file at {}", pid_file.display());
     }
 
-    Ok(())
+    match systemd_unit_active() {
+        Some(true) => {
+            println!("[OK] Gateway is running (systemd user unit {SYSTEMD_UNIT})");
+            Ok(())
+        }
+        Some(false) => anyhow::bail!(
+            "Gateway is not running (no live PID file; systemd unit {SYSTEMD_UNIT} is inactive)"
+        ),
+        None => {
+            anyhow::bail!("Gateway is not running (no live PID file; systemctl is not available)")
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_status(_pid_file: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("status is only supported on Unix systems")
 }
 
 // fix#52: Unit tests for file watcher 5-layer protection stack
