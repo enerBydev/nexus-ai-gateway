@@ -169,44 +169,20 @@ pub struct Config {
     pub edit_rescue_enabled: bool,
 }
 
+/// Process environment captured once, before any `.env` file is loaded into it.
+///
+/// `dotenvy` only fills in variables that are not already set, and later code
+/// (`CORS_ALLOWED_ORIGINS`, `DRAIN_TIMEOUT_SECS`, `ALLOWED_IPS`, ...) reads
+/// `std::env::var` directly, so the process environment is still populated at
+/// startup on purpose. Reloads must NOT read that mutated environment: they
+/// reuse this snapshot, so a value deleted from the file cannot survive in the
+/// process environment and the file can never win over the shell environment.
+fn process_env_snapshot() -> HashMap<String, String> {
+    static SNAPSHOT: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    SNAPSHOT.get_or_init(|| env::vars_os().map(Config::lossy_env_entry).collect()).clone()
+}
+
 impl Config {
-    /// Return the ordered list of env file paths to load
-    fn env_file_paths(custom_path: Option<PathBuf>) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-
-        if let Some(path) = custom_path {
-            paths.push(path);
-        }
-
-        paths.push(PathBuf::from("./.env"));
-
-        if let Ok(home) = env::var("HOME") {
-            paths.push(PathBuf::from(home).join(".nexus-ai-gateway.env"));
-        }
-
-        paths.push(PathBuf::from("/etc/nexus-ai-gateway/.env"));
-
-        paths
-    }
-
-    /// Load environment variables into a HashMap from process env and .env files
-    /// Values from later files override earlier ones
-    fn load_env_to_map(custom_path: Option<PathBuf>) -> Result<HashMap<String, String>> {
-        let mut map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
-
-        for path in Self::env_file_paths(custom_path) {
-            if path.exists() {
-                if let Ok(iter) = dotenvy::from_path_iter(&path) {
-                    for item in iter.flatten() {
-                        map.insert(item.0, item.1);
-                    }
-                }
-            }
-        }
-
-        Ok(map)
-    }
-
     /// Helper to get a value from the env map
     fn get_from_map(map: &HashMap<String, String>, key: &str) -> Option<String> {
         map.get(key).cloned()
@@ -753,28 +729,11 @@ impl Config {
 
     /// Build Config from the process environment.
     ///
-    /// Precedence (BY DESIGN): shell environment wins over .env file values.
-    /// `load_dotenv()` uses dotenvy which does NOT override existing env vars,
-    /// so after loading, the process environment contains both shell and .env values with
-    /// shell taking precedence. This differs from `reload()` where .env wins
-    /// (see `load_env_to_map` which overlays .env on top of process env).
+    /// Precedence (BY DESIGN, identical at startup and on reload): the process
+    /// environment wins over `.env` file values. Both paths go through
+    /// [`ConfigSource::load`], so the precedence cannot flip between them.
     pub fn from_env_with_path(custom_path: Option<PathBuf>) -> Result<Self> {
-        // Step 1: Load .env into process env (dotenvy default: shell vars win)
-        let resolved_env_path = Self::load_dotenv(custom_path.clone());
-        if let Some(ref path) = resolved_env_path {
-            eprintln!("\u{1f4c4} Loaded config from: {}", path.display());
-        } else {
-            eprintln!("\u{2139}\u{fe0f} No .env file found, using environment variables only");
-        }
-
-        // Step 2: Collect process env into map (now includes .env, with shell precedence)
-        let map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
-
-        // Step 3: Parse config from the unified map (single source of truth)
-        let mut config = Self::from_map(&map)?;
-        config.config_path = custom_path;
-        config.env_file_path = resolved_env_path;
-        Ok(config)
+        ConfigSource::capture(custom_path).load()
     }
 
     /// Returns the chat completions URL for the default upstream.
@@ -904,21 +863,89 @@ impl Config {
             }
         }
     }
+}
 
-    /// Reload config from environment/dotenv file
-    /// Preserves CLI overrides (debug, verbose, port)
+/// Immutable snapshot of where configuration comes from.
+///
+/// `base_env` is the process environment as it was BEFORE any `.env` file was
+/// loaded into the process. Every build of a [`Config`] merges that snapshot
+/// with the current contents of the single resolved env file, so startup,
+/// SIGHUP and the file watcher all see the same precedence and a key deleted
+/// from the file cannot linger in the process environment.
+#[derive(Clone)]
+pub struct ConfigSource {
+    base_env: HashMap<String, String>,
+    config_path: Option<PathBuf>,
+    env_file_path: Option<PathBuf>,
+}
+
+impl ConfigSource {
+    /// Capture the process environment and resolve the env file.
+    ///
+    /// Also loads the file into the process environment (legacy behavior kept
+    /// for code that reads `std::env::var` directly), but the captured
+    /// snapshot is taken first and is what config builds use.
+    pub fn capture(custom_path: Option<PathBuf>) -> Self {
+        let base_env = process_env_snapshot();
+        let env_file_path = Config::load_dotenv(custom_path.clone());
+        if let Some(ref path) = env_file_path {
+            eprintln!("\u{1f4c4} Loaded config from: {}", path.display());
+        } else {
+            eprintln!("\u{2139}\u{fe0f} No .env file found, using environment variables only");
+        }
+        Self { base_env, config_path: custom_path, env_file_path }
+    }
+
+    /// Build a source from explicit parts (tests, embedders that manage their
+    /// own environment). No process environment is mutated.
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        base_env: HashMap<String, String>,
+        config_path: Option<PathBuf>,
+        env_file_path: Option<PathBuf>,
+    ) -> Self {
+        Self { base_env, config_path, env_file_path }
+    }
+
+    /// Current values of the env file, if it still exists.
+    fn file_env(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Some(path) = &self.env_file_path {
+            if let Ok(iter) = dotenvy::from_path_iter(path) {
+                for item in iter.flatten() {
+                    map.insert(item.0, item.1);
+                }
+            }
+        }
+        map
+    }
+
+    /// One merged snapshot: file values first, process-environment snapshot wins.
+    fn merged_env(&self) -> HashMap<String, String> {
+        let mut map = self.file_env();
+        map.extend(self.base_env.clone());
+        map
+    }
+
+    /// Build a Config from the snapshot. Never mutates global state; an
+    /// invalid result leaves the caller's active config untouched.
+    pub fn load(&self) -> Result<Config> {
+        let mut config = Config::from_map(&self.merged_env())?;
+        config.config_path = self.config_path.clone();
+        config.env_file_path = self.env_file_path.clone();
+        Ok(config)
+    }
+
+    /// Rebuild the config, preserving CLI overrides that cannot be re-read
+    /// from the environment (they were parsed from argv at startup).
     pub fn reload(
+        &self,
         cli_debug: bool,
         cli_verbose: bool,
         cli_port: Option<u16>,
         cli_bind: Option<String>,
-        config_path: Option<PathBuf>,
-    ) -> Result<Self> {
-        let env_map = Self::load_env_to_map(config_path.clone())?;
-        let mut config = Self::from_map(&env_map)?;
-        // fix#52 (CodeRabbit): Preserve config_path so subsequent reloads
-        // (SIGHUP/watcher) still use the custom --config path
-        config.config_path = config_path;
+    ) -> Result<Config> {
+        let mut config = self.load()?;
         if cli_debug {
             config.debug = true;
         }
@@ -935,6 +962,23 @@ impl Config {
             config.bind_addr = bind;
         }
         Ok(config)
+    }
+
+    /// Build a candidate config and swap it in only when it is valid.
+    /// Returns the previous model-map size on success; on error the shared
+    /// config still holds the previous complete snapshot.
+    pub fn apply_reload(
+        &self,
+        shared: &SharedConfig,
+        cli_debug: bool,
+        cli_verbose: bool,
+        cli_port: Option<u16>,
+        cli_bind: Option<String>,
+    ) -> Result<usize> {
+        let new_config = self.reload(cli_debug, cli_verbose, cli_port, cli_bind)?;
+        let old_maps = shared.load().model_map.len();
+        shared.store(Arc::new(new_config));
+        Ok(old_maps)
     }
 }
 
@@ -1450,5 +1494,86 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(config.api_key, Some("test-key".to_string()));
+    }
+
+    // =========================================================================
+    // COR-16: one atomic config snapshot for startup, SIGHUP and the watcher
+    // =========================================================================
+
+    /// Create a unique temp env file for a test.
+    fn temp_env_file(label: &str, contents: &str) -> PathBuf {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("nexus-cfg-{label}-{}-{n}.env", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn startup_and_reload_share_the_same_precedence() {
+        // Regression: startup used to give the process env precedence while
+        // reload overlaid the file on top of it (file won). Same source now.
+        let path = temp_env_file("precedence", "PORT=8000\nUPSTREAM_BASE_URL=http://file\n");
+        let mut base = HashMap::new();
+        base.insert("UPSTREAM_BASE_URL".to_string(), "http://process".to_string());
+        base.insert("PORT".to_string(), "9000".to_string());
+
+        let source = ConfigSource::from_parts(base, Some(path.clone()), Some(path.clone()));
+
+        let startup = source.load().unwrap();
+        assert_eq!(startup.port, 9000, "process env wins at startup");
+        assert_eq!(startup.base_url, "http://process");
+
+        let reloaded = source.reload(false, false, None, None).unwrap();
+        assert_eq!(reloaded.port, 9000, "reload must not flip precedence (.env used to win)");
+        assert_eq!(reloaded.base_url, "http://process");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_drops_keys_deleted_from_the_env_file() {
+        let path = temp_env_file(
+            "deleted",
+            "UPSTREAM_BASE_URL=http://file\nMODEL_MAP_CLAUDE_OPUS_4_6=default:m\n",
+        );
+        let source =
+            ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+        assert!(source.load().unwrap().model_map.contains_key("claude-opus-4-6"));
+
+        // The operator removes the mapping from the file.
+        std::fs::write(&path, "UPSTREAM_BASE_URL=http://file\n").unwrap();
+
+        let reloaded = source.reload(false, false, None, None).unwrap();
+        assert!(
+            !reloaded.model_map.contains_key("claude-opus-4-6"),
+            "keys deleted from the file must not survive via the process environment"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_reload_keeps_the_active_config() {
+        let path = temp_env_file("invalid", "UPSTREAM_BASE_URL=http://file\nPORT=9001\n");
+        let source =
+            ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+
+        let shared: SharedConfig =
+            Arc::new(arc_swap::ArcSwap::from_pointee(source.load().unwrap()));
+        let before = shared.load_full();
+        assert_eq!(before.port, 9001);
+
+        // Break the file: no UPSTREAM_BASE_URL anywhere -> the candidate is invalid.
+        std::fs::write(&path, "PORT=9002\n").unwrap();
+        assert!(source.apply_reload(&shared, false, false, None, None).is_err());
+
+        let after = shared.load_full();
+        assert!(Arc::ptr_eq(&before, &after), "a failed reload must not swap the active snapshot");
+        assert_eq!(after.port, 9001, "the previous complete config stays active");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

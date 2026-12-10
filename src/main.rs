@@ -25,7 +25,7 @@ use axum::response::Response;
 use axum::{routing::post, Extension, Router};
 use clap::Parser;
 use cli::{Cli, Command};
-use config::{Config, SharedConfig};
+use config::{Config, ConfigSource, SharedConfig};
 // use daemonize::Daemonize;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use reqwest::Client;
@@ -160,22 +160,21 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Issue #77 I3: Shared config reload core — used by both the SIGHUP handler and the file
-/// watcher. Loads the current config path, calls `Config::reload`, and on success swaps the
-/// new config into the shared `ArcSwap` and logs the model-map delta; on failure, logs the
-/// error. `source` distinguishes the caller in the log output (e.g. "SIGHUP" vs "auto").
+/// watcher. Rebuilds the config from the startup snapshot ([`ConfigSource`]) and swaps it
+/// into the shared `ArcSwap` only when it is valid; on failure, logs the error and keeps
+/// the previous complete snapshot. `source` distinguishes the caller in the log output
+/// (e.g. "SIGHUP" vs "auto").
 fn apply_config_reload(
     shared_config: &SharedConfig,
+    config_source: &ConfigSource,
     cli_debug: bool,
     cli_verbose: bool,
     cli_port: Option<u16>,
     cli_bind: Option<String>,
     source: &str,
 ) {
-    let reload_path = shared_config.load().config_path.clone();
-    match Config::reload(cli_debug, cli_verbose, cli_port, cli_bind, reload_path) {
-        Ok(new_config) => {
-            let old_maps = shared_config.load().model_map.len();
-            shared_config.store(Arc::new(new_config));
+    match config_source.apply_reload(shared_config, cli_debug, cli_verbose, cli_port, cli_bind) {
+        Ok(old_maps) => {
             let new_maps = shared_config.load().model_map.len();
             tracing::info!(
                 "✅ Config {} reloaded: {} model mappings (was {})",
@@ -185,13 +184,17 @@ fn apply_config_reload(
             );
         }
         Err(e) => {
-            tracing::error!("❌ Config {} reload failed: {}", source, e);
+            tracing::error!("❌ Config {} reload failed (keeping previous config): {}", source, e);
         }
     }
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let mut config = Config::from_env_with_path(cli.config)?;
+    // Capture the environment snapshot once: every reload reuses it, so the
+    // precedence (process env > .env) is the same forever and keys deleted from
+    // the file cannot survive in the already-mutated process environment.
+    let config_source = ConfigSource::capture(cli.config.clone());
+    let mut config = config_source.load()?;
 
     if cli.debug {
         config.debug = true;
@@ -591,6 +594,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let reload_in_progress = Arc::new(AtomicBool::new(false));
     let reload_flag_sighup = reload_in_progress.clone();
     let reload_flag_watcher = reload_in_progress.clone();
+    // COR-16: both reload paths share the same startup snapshot (env + file path).
+    let reload_source_sighup = Arc::new(config_source);
+    let reload_source_watcher = reload_source_sighup.clone();
     // Issue #78: per-closure clones of the startup-resolved bind for reload() calls.
     let cli_bind_sighup = cli_bind.clone();
     let cli_bind_watcher = cli_bind.clone();
@@ -614,6 +620,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
             apply_config_reload(
                 &reload_config,
+                &reload_source_sighup,
                 cli_debug,
                 cli_verbose,
                 cli_port,
@@ -635,8 +642,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         use notify::event::ModifyKind;
         use notify::{Event, EventKind, RecursiveMode, Watcher};
 
-        // Derive watch_path from stored config (partial fix for #45)
-        let env_path = watch_config.load().config_path.clone().unwrap_or_else(|| {
+        // Derive watch_path from the same source that was actually loaded at
+        // startup (COR-16): watching a different file than the one feeding the
+        // config is how stale values used to survive. Custom --config still wins;
+        // when no file was loaded, keep the historical default location.
+        let env_path = {
+            let startup = watch_config.load();
+            startup.env_file_path.clone().or_else(|| startup.config_path.clone())
+        }
+        .unwrap_or_else(|| {
             std::env::var("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".nexus-ai-gateway.env"))
                 .unwrap_or_else(|_| std::path::PathBuf::from(".env"))
@@ -742,6 +756,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     tracing::info!("🔄 .env changed — auto-reloading config...");
                     apply_config_reload(
                         &watch_config,
+                        &reload_source_watcher,
                         cli_debug,
                         cli_verbose,
                         cli_port,
