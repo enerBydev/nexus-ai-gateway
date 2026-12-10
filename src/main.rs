@@ -1,4 +1,5 @@
 mod access_control;
+mod adapters;
 mod auth;
 mod body_limit;
 mod capabilities;

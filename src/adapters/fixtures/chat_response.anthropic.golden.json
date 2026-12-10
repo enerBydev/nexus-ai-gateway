@@ -1,0 +1,20 @@
+{
+  "id": "chatcmpl-1",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-6",
+  "content": [
+    { "type": "thinking", "thinking": "plan", "signature": "<provenance>" },
+    { "type": "text", "text": "Here: done." },
+    { "type": "tool_use", "id": "functions_Bash_0", "name": "Bash", "input": { "cmd": "ls" } }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 70,
+    "output_tokens": 20,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 30,
+    "service_tier": "default"
+  }
+}
