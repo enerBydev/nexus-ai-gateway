@@ -270,10 +270,7 @@ fn reload_accepts_cli_overrides() {
     fn _assert_reload_signature(
         _f: fn(
             &crate::config::ConfigSource,
-            bool,
-            bool,
-            Option<u16>,
-            Option<String>,
+            &crate::config::ReloadOverrides,
         ) -> anyhow::Result<crate::config::Config>,
     ) {
     }
@@ -331,6 +328,7 @@ fn config_has_config_path_field() {
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
         max_request_body_bytes: 32 * 1024 * 1024,
+        cors_allowed_origins: Vec::new(),
         edit_rescue_enabled: false,
     };
 
@@ -386,6 +384,7 @@ fn config_path_defaults_to_none() {
         disable_thinking_models: Vec::new(),
         thinking_budget_tokens: None,
         max_request_body_bytes: 32 * 1024 * 1024,
+        cors_allowed_origins: Vec::new(),
         edit_rescue_enabled: false,
     };
 
@@ -460,7 +459,7 @@ fn reload_preserves_custom_config_path() {
 
     let source = ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
     let cfg = source
-        .reload(false, false, None, None)
+        .reload(&Default::default())
         .expect("reload with a custom config path should succeed");
 
     assert_eq!(

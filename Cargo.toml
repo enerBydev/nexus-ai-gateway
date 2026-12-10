@@ -57,6 +57,8 @@ async-stream = "0.3"
 # Async streams
 bytes = "1"
 pin-project = "1.1"
+# Body limiting for the hot-reloadable request size cap (COR-16)
+http-body-util = "0.1"
 
 # HTML text extraction
 regex = "1.11"
