@@ -182,6 +182,35 @@ fn process_env_snapshot() -> HashMap<String, String> {
     SNAPSHOT.get_or_init(|| env::vars_os().map(Config::lossy_env_entry).collect()).clone()
 }
 
+/// Encode a Claude model id for a `MODEL_MAP_*` environment key.
+///
+/// The legacy convention mapped `-` to `_`, which cannot distinguish a dot
+/// (`claude-2.1`) from a dash (`claude-2-1`): both became `CLAUDE_2_1`.
+/// The canonical encoding extends it so it is reversible:
+/// `-` -> `_`, `.` -> `__`. Keys written the old way (no `__`) decode exactly
+/// as before, so existing `MODEL_MAP_*` entries keep working.
+pub fn encode_model_map_key(model_id: &str) -> String {
+    model_id.to_lowercase().replace('-', "_").replace('.', "__")
+}
+
+/// Decode a `MODEL_MAP_*` key back to a Claude model id (inverse of
+/// [`encode_model_map_key`] for ids without literal underscores).
+pub fn decode_model_map_key(raw: &str) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '_' if chars.peek() == Some(&'_') => {
+                chars.next();
+                decoded.push('.');
+            }
+            '_' => decoded.push('-'),
+            other => decoded.extend(other.to_lowercase()),
+        }
+    }
+    decoded
+}
+
 impl Config {
     /// Helper to get a value from the env map
     fn get_from_map(map: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -469,32 +498,56 @@ impl Config {
         //   MODEL_MAP_X=upstream:model:none       -> mechanism = Some(None)
         //   MODEL_MAP_X=upstream:model:chat_template -> mechanism = Some(ChatTemplate)
         //   MODEL_MAP_X=upstream:model:anthropic_api -> mechanism = Some(AnthropicApi)
+        // COR-28: keys are decoded with the reversible `_`/`__` codec; sorting the
+        // raw keys makes collision resolution deterministic (it used to depend on
+        // HashMap iteration order).
         let mut model_map = HashMap::new();
-        for (key, value) in data {
-            if let Some(model_id_raw) = key.strip_prefix("MODEL_MAP_") {
-                let model_id = model_id_raw.replace('_', "-").to_lowercase();
-                if let Some((upstream, rest)) = value.split_once(':') {
-                    // Only strip the last segment when it is a known mechanism: model ids may
-                    // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
-                    let (target, mechanism) = match rest.rsplit_once(':') {
-                        Some((t, m)) if !t.is_empty() => {
-                            match m.trim().parse::<ThinkingMechanism>() {
-                                Ok(tm) => (t.to_string(), Some(tm)),
-                                Err(_) => (rest.to_string(), Option::None),
-                            }
-                        }
-                        _ => (rest.to_string(), Option::None),
-                    };
-                    model_map.insert(
-                        model_id.clone(),
-                        ModelRoute {
-                            upstream_name: upstream.to_string(),
-                            target_model: target,
-                            thinking_mechanism: mechanism,
-                        },
-                    );
-                    eprintln!(" [PIN] Model map: {} -> {}:{}", model_id, upstream, value);
+        let mut model_map_origin: HashMap<String, String> = HashMap::new();
+        let mut model_map_entries: Vec<(&String, &String)> =
+            data.iter().filter(|(key, _)| key.starts_with("MODEL_MAP_")).collect();
+        model_map_entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in model_map_entries {
+            let raw_id = &key["MODEL_MAP_".len()..];
+            let model_id = decode_model_map_key(raw_id);
+            if let Some(previous) = model_map_origin.get(&model_id) {
+                let canonical = encode_model_map_key(&model_id);
+                let incoming_is_canonical = raw_id.to_lowercase() == canonical;
+                let previous_is_canonical =
+                    previous["MODEL_MAP_".len()..].to_lowercase() == canonical;
+                // The canonical spelling wins; otherwise the first sorted key wins.
+                let incoming_wins = incoming_is_canonical && !previous_is_canonical;
+                if !incoming_wins {
+                    crate::diag::warn(format!(
+                        "MODEL_MAP collision: '{}' and '{}' both decode to '{}'; keeping '{}'",
+                        previous, key, model_id, previous
+                    ));
+                    continue;
                 }
+                crate::diag::warn(format!(
+                    "MODEL_MAP collision: '{}' and '{}' both decode to '{}'; keeping canonical '{}'",
+                    previous, key, model_id, key
+                ));
+            }
+            model_map_origin.insert(model_id.clone(), key.clone());
+            if let Some((upstream, rest)) = value.split_once(':') {
+                // Only strip the last segment when it is a known mechanism: model ids may
+                // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
+                let (target, mechanism) = match rest.rsplit_once(':') {
+                    Some((t, m)) if !t.is_empty() => match m.trim().parse::<ThinkingMechanism>() {
+                        Ok(tm) => (t.to_string(), Some(tm)),
+                        Err(_) => (rest.to_string(), Option::None),
+                    },
+                    _ => (rest.to_string(), Option::None),
+                };
+                model_map.insert(
+                    model_id.clone(),
+                    ModelRoute {
+                        upstream_name: upstream.to_string(),
+                        target_model: target,
+                        thinking_mechanism: mechanism,
+                    },
+                );
+                eprintln!(" [PIN] Model map: {} -> {}:{}", model_id, upstream, value);
             }
         }
 
@@ -1609,5 +1662,63 @@ mod tests {
             buffered.iter().any(|message| message.contains("Invalid NEXUS_UPSTREAM_TYPE")),
             "warning must be buffered, got {buffered:?}"
         );
+    }
+
+    // =========================================================================
+    // COR-28: dotted model ids in MODEL_MAP_* keys
+    // =========================================================================
+
+    #[test]
+    fn model_map_key_encodes_dotted_ids() {
+        let mut map = make_test_map();
+        map.insert("MODEL_MAP_CLAUDE_2__1".to_string(), "default:legacy-model".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert!(
+            config.model_map.contains_key("claude-2.1"),
+            "dotted model id must be representable, got {:?}",
+            config.model_map.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn model_map_collision_is_deterministic_and_prefers_canonical() {
+        let mut map = make_test_map();
+        map.insert("MODEL_MAP_CLAUDE_2.1".to_string(), "default:from-literal-dot".to_string());
+        map.insert("MODEL_MAP_CLAUDE_2__1".to_string(), "default:from-canonical".to_string());
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-2.1").expect("route");
+        assert_eq!(
+            route.target_model, "from-canonical",
+            "the canonical encoding must win over a literal-dot alias"
+        );
+    }
+
+    #[test]
+    fn model_map_key_round_trips() {
+        for id in [
+            "claude-2.1",
+            "claude-2-1",
+            "claude-opus-4-6",
+            "claude-3.5-sonnet-20241022",
+            "claude-instant-1.2",
+        ] {
+            let encoded = encode_model_map_key(id);
+            assert_eq!(
+                decode_model_map_key(&encoded),
+                id,
+                "round-trip failed for {id} ({encoded})"
+            );
+        }
+    }
+
+    #[test]
+    fn model_map_encodings_do_not_collide() {
+        let dotted = encode_model_map_key("claude-2.1");
+        let dashed = encode_model_map_key("claude-2-1");
+        assert_ne!(dotted, dashed, "dot and dash must not share an encoding");
+        assert_eq!(dotted, "claude_2__1");
+        assert_eq!(dashed, "claude_2_1");
+        // Legacy keys keep decoding exactly as before.
+        assert_eq!(decode_model_map_key("CLAUDE_OPUS_4_6"), "claude-opus-4-6");
     }
 }

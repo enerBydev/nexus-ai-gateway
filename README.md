@@ -101,12 +101,16 @@ flowchart LR
 
 ### Model Routing Syntax
 
-Hyphens in Claude model IDs become underscores in env var names:
+Hyphens in Claude model IDs become underscores in env var names, and dots
+become double underscores, so `claude-2.1` (`CLAUDE_2__1`) cannot be confused
+with `claude-2-1` (`CLAUDE_2_1`). Keys written the old way (without `__`) keep
+working unchanged.
 
 ```bash
 MODEL_MAP_claude_opus_4_6=default:z-ai/glm5
 MODEL_MAP_claude_sonnet_4_6=bigmodel:glm-4-plus
 MODEL_MAP_claude_haiku_4_5=default:moonshotai/kimi-k2.5
+MODEL_MAP_claude_2__1=default:legacy-model   # claude-2.1
 ```
 
 Format: `MODEL_MAP_<claude_id_with_underscores>=<upstream_name>:<target_model>`

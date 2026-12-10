@@ -470,7 +470,8 @@ fn phase5_generate_env(
     // Model mappings section
     env_content.push_str("# ─── Model Mappings (ClaudeID -> upstream:NIMmodel) ─\n");
     for mapping in mappings {
-        let env_key = mapping.claude_id.replace('-', "_");
+        // Same reversible encoding the parser uses (COR-28).
+        let env_key = crate::config::encode_model_map_key(&mapping.claude_id);
         env_content.push_str(&format!(
             "MODEL_MAP_{}={}:{}\n",
             env_key, mapping.upstream, mapping.nim_model

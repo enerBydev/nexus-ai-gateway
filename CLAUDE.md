@@ -187,7 +187,7 @@ These behaviors are intentional and should not be changed:
 | `DISABLE_THINKING_MODELS` | (none) | Comma-separated denylist of target model substrings (Issue #101). Models matching any entry never receive `chat_template_kwargs` or `thinking` hints. Example: `DISABLE_THINKING_MODELS=mistral,devstral,llama` |
 | `THINKING_BUDGET_TOKENS` | (none) | Default `budget_tokens` for the AnthropicApi thinking mechanism (Issue #57). When set, Anthropic upstreams receive `thinking:{type:"enabled", budget_tokens:N}`. Client's own `budget_tokens` takes precedence. Clamped to be strictly less than `max_tokens` |
 
-Model mapping: `MODEL_MAP_<claude_id_with_underscores>=<upstream>:<model>[:<mechanism>]` (hyphens → underscores in model IDs). Optional 3rd segment overrides thinking mechanism: `chat_template`, `anthropic_api`, or `none`
+Model mapping: `MODEL_MAP_<claude_id_with_underscores>=<upstream>:<model>[:<mechanism>]` (hyphens → underscores, dots → double underscores in model IDs, so `claude-2.1` is `CLAUDE_2__1` and legacy `_`-only keys still decode as before). Optional 3rd segment overrides thinking mechanism: `chat_template`, `anthropic_api`, or `none`
 Per-upstream type: `UPSTREAM_<NAME>_TYPE=anthropic|nim|openai|openrouter` — overrides global `NEXUS_UPSTREAM_TYPE` for a named upstream
 
 ## Testing Strategy
