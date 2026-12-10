@@ -253,7 +253,8 @@ fn classify_transport_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-/// Resilient send for non-streaming: returns parsed OpenAI response.
+/// Resilient send for non-streaming: returns the parsed OpenAI response plus the
+/// number of upstream models skipped by the fallback chain (0 = the primary served).
 /// Auto-retries on 429 (rate limit) with exponential backoff.
 /// Auto-clamps max_tokens on 400 (too large) and retries.
 /// Issue #71: transport errors (connection refused, DNS, TLS) now enter the retry/fallback
@@ -266,7 +267,7 @@ pub(crate) async fn resilient_send(
     upstream_name: &str,
     circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     client_headers: &crate::proxy::headers::ClientHeaders,
-) -> ProxyResult<openai::OpenAIResponse> {
+) -> ProxyResult<(openai::OpenAIResponse, usize)> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
     let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
@@ -491,7 +492,7 @@ pub(crate) async fn resilient_send(
             if attempt > 1 {
                 tracing::info!("🔄 Request succeeded on attempt #{}", attempt);
             }
-            return Ok(resp);
+            return Ok((resp, fallback_used));
         }
 
         let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
@@ -677,7 +678,8 @@ pub(crate) async fn resilient_send(
 
 /// Resilient send for streaming: returns raw reqwest::Response (not parsed) plus the
 /// circuit-breaker generation it was admitted under.
-/// Same retry logic as resilient_send but returns the response for streaming.
+/// Same retry logic as resilient_send but returns the response for streaming, the
+/// circuit-breaker generation it was admitted under, and the fallback count.
 /// Issue #71: transport errors now enter the retry/fallback pipeline.
 /// COR-20: success is NOT recorded here — the caller records it when the STREAM
 /// completes, so a response whose body breaks mid-stream is not counted as healthy.
@@ -689,7 +691,7 @@ pub(crate) async fn resilient_send_raw(
     upstream_name: &str,
     circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     client_headers: &crate::proxy::headers::ClientHeaders,
-) -> ProxyResult<(reqwest::Response, u32)> {
+) -> ProxyResult<(reqwest::Response, u32, usize)> {
     let mut attempt: u32 = 0;
     let mut fallback_used: usize = 0; // Issue #67: fallback models tried so far
     let mut first_byte_stalls: u32 = 0; // COR-13: bounded same-model first-byte retries
@@ -873,7 +875,7 @@ pub(crate) async fn resilient_send_raw(
             if attempt > 1 {
                 tracing::info!("🔄 Streaming request succeeded on attempt #{}", attempt);
             }
-            return Ok((response, generation));
+            return Ok((response, generation, fallback_used));
         }
 
         let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
@@ -1256,6 +1258,7 @@ mod fallback_tests {
             stream_options: None,
             tools: None,
             tool_choice: None,
+            parallel_tool_calls: None,
             chat_template_kwargs: None,
             reasoning_effort: None,
             thinking: None,

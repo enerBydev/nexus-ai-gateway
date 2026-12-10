@@ -9,6 +9,7 @@
 //! - Retry logic with exponential backoff
 //! - Streaming and non-streaming request handling
 
+pub mod anthropic_passthrough;
 pub mod classify;
 pub mod concurrency;
 pub mod discovery;
@@ -24,9 +25,8 @@ pub mod sse;
 pub mod streaming;
 pub mod token_scaling;
 
-use axum::extract::rejection::JsonRejection;
 use axum::extract::ConnectInfo;
-use axum::{http::HeaderMap, response::Response, Extension, Json};
+use axum::{http::HeaderMap, response::Response, Extension};
 use metrics::{counter, gauge, histogram};
 use reqwest::Client;
 
@@ -314,14 +314,19 @@ pub async fn proxy_handler(
     Extension(telemetry_ctx): Extension<Option<crate::telemetry::TelemetryContext>>,
     headers: HeaderMap, // Issue #35 F4: Extract client headers for forwarding
     ConnectInfo(client_addr): ConnectInfo<std::net::SocketAddr>,
-    json_req: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
+    // COR-07: the raw bytes are kept so the native Anthropic passthrough can forward the
+    // client's original JSON instead of the typed (lossy for unknown intra-block fields)
+    // request. The body limit still applies: Bytes buffers through the limited body.
+    raw_body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> ProxyResult<Response> {
     // S3: Track active connections
     let _conn_guard = ConnectionGuard::new();
 
     // Invalid JSON, missing fields and oversized bodies become Anthropic-shaped errors
     // instead of Axum's plain-text 400/413/422.
-    let Json(mut req) = json_req.map_err(crate::error::json_rejection_to_proxy_error)?;
+    let raw_body = raw_body.map_err(crate::error::bytes_rejection_to_proxy_error)?;
+    let mut req: anthropic::AnthropicRequest = serde_json::from_slice(&raw_body)
+        .map_err(|e| ProxyError::Transform(format!("Invalid JSON request: {e}")))?;
 
     // Reject semantically invalid requests before metrics, transforms, or any upstream call.
     validate_request(&req)?;
@@ -404,6 +409,33 @@ pub async fn proxy_handler(
         }
     }
 
+    // Issue #35 F9: Pre-resolve upstream_name for conditional chat_template_kwargs
+    let (target_model_pre, upstream_name_pre) =
+        transform::resolve_model_and_upstream(&req.model, true, &config);
+
+    // COR-07: an Anthropic upstream speaks the Messages API natively. Branch before the
+    // OpenAI transform (and before the NIM-specific edit rescue) so the original body and
+    // the native SSE events are relayed instead of being converted. Every other upstream
+    // keeps the existing adapter path unchanged.
+    if config.get_upstream_type(&upstream_name_pre) == crate::config::UpstreamType::Anthropic {
+        tracing::info!(
+            "🔌 Native Anthropic passthrough: upstream='{}' target='{}'",
+            upstream_name_pre,
+            target_model_pre
+        );
+        return anthropic_passthrough::handle_anthropic_passthrough(
+            config,
+            client,
+            &raw_body,
+            &req,
+            &target_model_pre,
+            &upstream_name_pre,
+            model_semaphores,
+            client_headers,
+        )
+        .await;
+    }
+
     // Issue #88 P6 / #93: rescue Edit failures caused by CC Unicode normalization
     // before forwarding upstream — rewrites a unique fuzzy match on disk (guarded to
     // src/ within cwd) and turns the failing tool_result into success so the model
@@ -412,8 +444,6 @@ pub async fn proxy_handler(
         crate::proxy::edit_rescue::rescue_request_edits(&mut req).await;
     }
 
-    // Issue #35 F9: Pre-resolve upstream_name for conditional chat_template_kwargs
-    let (_, upstream_name_pre) = transform::resolve_model_and_upstream(&req.model, true, &config);
     let transform_result =
         transform::anthropic_to_openai(req.clone(), &config, &upstream_name_pre)?;
     let mut openai_req = transform_result.request;
@@ -692,6 +722,7 @@ mod validation_tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            cors_allowed_origins: Vec::new(),
             edit_rescue_enabled: false,
         }
     }
@@ -700,7 +731,7 @@ mod validation_tests {
     async fn proxy_handler_rejects_invalid_request_before_upstream() {
         use axum::extract::connect_info::ConnectInfo;
         use axum::response::IntoResponse;
-        use axum::{Extension, Json};
+        use axum::Extension;
         use std::net::SocketAddr;
 
         let shared_config: crate::config::SharedConfig =
@@ -724,7 +755,7 @@ mod validation_tests {
             Extension(None::<crate::telemetry::TelemetryContext>),
             axum::http::HeaderMap::new(),
             ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))),
-            Ok(Json(req)),
+            Ok(axum::body::Bytes::from(serde_json::to_vec(&req).expect("request serializes"))),
         )
         .await
         .expect_err("invalid request must not reach an upstream");
@@ -739,10 +770,11 @@ mod validation_tests {
 mod json_rejection_tests {
     use super::*;
     use axum::body::Body;
+    use axum::extract::rejection::JsonRejection;
     use axum::extract::DefaultBodyLimit;
     use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
     use axum::routing::post;
-    use axum::Router;
+    use axum::{Json, Router};
     use tower::ServiceExt;
 
     async fn echo(
@@ -967,6 +999,7 @@ mod context_window_tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            cors_allowed_origins: Vec::new(),
             edit_rescue_enabled: false,
         }
     }

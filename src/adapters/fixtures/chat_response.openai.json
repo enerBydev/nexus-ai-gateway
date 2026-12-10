@@ -1,0 +1,45 @@
+{
+  "id": "chatcmpl-1",
+  "object": "chat.completion",
+  "created": 1,
+  "model": "gpt-x",
+  "service_tier": "default",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": [
+          { "type": "text", "text": "Here: " },
+          {
+            "type": "text",
+            "text": "done.",
+            "annotations": [
+              { "type": "url_citation", "url": "https://e.com", "title": "E" }
+            ]
+          }
+        ],
+        "reasoning_content": "plan",
+        "tool_calls": [
+          {
+            "id": "functions.Bash:0",
+            "type": "function",
+            "function": { "name": "Bash", "arguments": "{\"cmd\":\"ls\"}" }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    },
+    {
+      "index": 1,
+      "message": { "role": "assistant", "content": "second choice" },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 20,
+    "total_tokens": 120,
+    "prompt_tokens_details": { "cached_tokens": 30 }
+  }
+}

@@ -283,6 +283,10 @@ pub enum ResponseContent {
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// COR-07: any other Anthropic content block kept verbatim (`redacted_thinking`,
+    /// `server_tool_use`, `web_search_tool_result`, …). Untagged and last, so it only
+    /// catches blocks the typed variants above cannot represent.
+    Other(Value),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

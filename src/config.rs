@@ -165,6 +165,9 @@ pub struct Config {
     /// Maximum accepted request body. Large contexts exceed Axum's 2 MiB default.
     /// Configurable via `MAX_REQUEST_BODY_BYTES` (default 32 MiB).
     pub max_request_body_bytes: usize,
+    /// Allowed browser origins for the main listener (`CORS_ALLOWED_ORIGINS`).
+    /// Empty keeps the historical localhost-only default.
+    pub cors_allowed_origins: Vec<String>,
     /// Opt-in workspace edit rescue (writes outside the gateway's data dirs).
     pub edit_rescue_enabled: bool,
 }
@@ -619,6 +622,19 @@ impl Config {
             .filter(|&v| v >= 1024)
             .unwrap_or(32 * 1024 * 1024);
 
+        // COR-16: CORS used to be read straight from the process environment in
+        // main(), so it could never follow a reload. It is part of the config
+        // snapshot now; an empty list keeps the localhost-only default.
+        let cors_allowed_origins = Self::get_from_map(data, "CORS_ALLOWED_ORIGINS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // Dynamic context window mapping (Issue #28)
         let cc_model_context_windows = Self::get_from_map(data, "CC_MODEL_CONTEXT_WINDOWS")
             .map(|v| Self::parse_model_context_windows(&v))
@@ -737,6 +753,7 @@ impl Config {
             disable_thinking_models,
             thinking_budget_tokens,
             max_request_body_bytes,
+            cors_allowed_origins,
             edit_rescue_enabled,
         })
     }
@@ -927,6 +944,18 @@ pub struct ConfigSource {
     env_file_path: Option<PathBuf>,
 }
 
+/// Startup-resolved values a reload must preserve because they cannot change
+/// without restarting the process: CLI flags and the already-bound listeners.
+#[derive(Clone, Debug, Default)]
+pub struct ReloadOverrides {
+    pub debug: bool,
+    pub verbose: bool,
+    pub port: Option<u16>,
+    pub bind: Option<String>,
+    pub admin_port: Option<u16>,
+    pub admin_bind: Option<String>,
+}
+
 impl ConfigSource {
     /// Capture the process environment and resolve the env file.
     ///
@@ -984,30 +1013,30 @@ impl ConfigSource {
         Ok(config)
     }
 
-    /// Rebuild the config, preserving CLI overrides that cannot be re-read
-    /// from the environment (they were parsed from argv at startup).
-    pub fn reload(
-        &self,
-        cli_debug: bool,
-        cli_verbose: bool,
-        cli_port: Option<u16>,
-        cli_bind: Option<String>,
-    ) -> Result<Config> {
+    /// Rebuild the config, preserving startup-resolved values that cannot be
+    /// re-read or changed by a reload (CLI flags and bound listeners).
+    pub fn reload(&self, overrides: &ReloadOverrides) -> Result<Config> {
         let mut config = self.load()?;
-        if cli_debug {
+        if overrides.debug {
             config.debug = true;
         }
-        if cli_verbose {
+        if overrides.verbose {
             config.verbose = true;
         }
-        if let Some(port) = cli_port {
+        if let Some(port) = overrides.port {
             config.port = port;
         }
-        // Issue #78: the listener is bound once at startup and cannot be re-bound on
-        // reload; preserve the startup-resolved bind_addr so the reported config
-        // matches reality (mirrors the cli_port override behavior).
-        if let Some(bind) = cli_bind {
-            config.bind_addr = bind;
+        // Issue #78: the listeners are bound once at startup and cannot be re-bound on
+        // reload; preserve the startup-resolved addresses so the reported config
+        // matches reality (mirrors the CLI override behavior).
+        if let Some(bind) = &overrides.bind {
+            config.bind_addr = bind.clone();
+        }
+        if let Some(port) = overrides.admin_port {
+            config.admin_port = port;
+        }
+        if let Some(bind) = &overrides.admin_bind {
+            config.admin_bind_addr = bind.clone();
         }
         Ok(config)
     }
@@ -1018,12 +1047,9 @@ impl ConfigSource {
     pub fn apply_reload(
         &self,
         shared: &SharedConfig,
-        cli_debug: bool,
-        cli_verbose: bool,
-        cli_port: Option<u16>,
-        cli_bind: Option<String>,
+        overrides: &ReloadOverrides,
     ) -> Result<usize> {
-        let new_config = self.reload(cli_debug, cli_verbose, cli_port, cli_bind)?;
+        let new_config = self.reload(overrides)?;
         let old_maps = shared.load().model_map.len();
         shared.store(Arc::new(new_config));
         Ok(old_maps)
@@ -1078,6 +1104,7 @@ impl Config {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            cors_allowed_origins: Vec::new(),
             edit_rescue_enabled: false,
         }
     }
@@ -1752,7 +1779,7 @@ mod tests {
         assert_eq!(startup.port, 9000, "process env wins at startup");
         assert_eq!(startup.base_url, "http://process");
 
-        let reloaded = source.reload(false, false, None, None).unwrap();
+        let reloaded = source.reload(&ReloadOverrides::default()).unwrap();
         assert_eq!(reloaded.port, 9000, "reload must not flip precedence (.env used to win)");
         assert_eq!(reloaded.base_url, "http://process");
 
@@ -1772,7 +1799,7 @@ mod tests {
         // The operator removes the mapping from the file.
         std::fs::write(&path, "UPSTREAM_BASE_URL=http://file\n").unwrap();
 
-        let reloaded = source.reload(false, false, None, None).unwrap();
+        let reloaded = source.reload(&ReloadOverrides::default()).unwrap();
         assert!(
             !reloaded.model_map.contains_key("claude-opus-4-6"),
             "keys deleted from the file must not survive via the process environment"
@@ -1794,13 +1821,59 @@ mod tests {
 
         // Break the file: no UPSTREAM_BASE_URL anywhere -> the candidate is invalid.
         std::fs::write(&path, "PORT=9002\n").unwrap();
-        assert!(source.apply_reload(&shared, false, false, None, None).is_err());
+        assert!(source.apply_reload(&shared, &ReloadOverrides::default()).is_err());
 
         let after = shared.load_full();
         assert!(Arc::ptr_eq(&before, &after), "a failed reload must not swap the active snapshot");
         assert_eq!(after.port, 9001, "the previous complete config stays active");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_preserves_bound_listeners_but_reloads_everything_else() {
+        // The listeners are bound once: a reload must keep reporting the startup
+        // addresses even when the file claims new ones. Everything else follows the file.
+        let path = temp_env_file(
+            "listeners",
+            "UPSTREAM_BASE_URL=http://file\nPORT=8000\nADMIN_PORT=8001\n\
+             BIND_ADDR=0.0.0.0\nADMIN_BIND_ADDR=0.0.0.0\nMAX_REQUEST_BODY_BYTES=4096\n",
+        );
+        let source =
+            ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+        let overrides = ReloadOverrides {
+            port: Some(9000),
+            bind: Some("127.0.0.1".to_string()),
+            admin_port: Some(9001),
+            admin_bind: Some("127.0.0.1".to_string()),
+            ..Default::default()
+        };
+
+        let reloaded = source.reload(&overrides).unwrap();
+        assert_eq!(reloaded.port, 9000, "main listener cannot be re-bound");
+        assert_eq!(reloaded.bind_addr, "127.0.0.1");
+        assert_eq!(reloaded.admin_port, 9001, "admin listener cannot be re-bound");
+        assert_eq!(reloaded.admin_bind_addr, "127.0.0.1");
+        assert_eq!(
+            reloaded.max_request_body_bytes, 4096,
+            "request-scoped settings must follow the file"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cors_origins_are_parsed_and_default_to_empty() {
+        let config = Config::from_map(&make_test_map()).unwrap();
+        assert!(config.cors_allowed_origins.is_empty(), "empty keeps the localhost default");
+
+        let mut map = make_test_map();
+        map.insert(
+            "CORS_ALLOWED_ORIGINS".to_string(),
+            " http://a.example , ,http://b.example ".to_string(),
+        );
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.cors_allowed_origins, vec!["http://a.example", "http://b.example"]);
     }
 
     #[test]

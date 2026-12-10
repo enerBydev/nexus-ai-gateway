@@ -1,0 +1,64 @@
+{
+  "model": "claude-sonnet-4-6",
+  "max_tokens": 512,
+  "system": [
+    { "type": "text", "text": "sys" },
+    { "type": "text", "text": "cached", "cache_control": { "type": "ephemeral" } }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "hi" },
+        {
+          "type": "image",
+          "source": { "type": "base64", "media_type": "image/png", "data": "aW1n" }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        { "type": "thinking", "thinking": "hmm", "signature": "nexus:v1:x" },
+        { "type": "text", "text": "calling" },
+        {
+          "type": "tool_use",
+          "id": "functions.Bash:0",
+          "name": "Bash",
+          "input": { "cmd": "ls" }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "functions.Bash:0",
+          "content": [
+            { "type": "text", "text": "out" },
+            {
+              "type": "image",
+              "source": { "type": "base64", "media_type": "image/png", "data": "aW1n" }
+            }
+          ]
+        },
+        { "type": "text", "text": "after" }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "Bash",
+      "description": "run",
+      "input_schema": {
+        "type": "object",
+        "properties": { "cmd": { "type": "string" } }
+      }
+    }
+  ],
+  "tool_choice": { "type": "auto", "disable_parallel_tool_use": true },
+  "stop_sequences": ["END"],
+  "metadata": { "user_id": "u" },
+  "top_k": 5
+}

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use axum::http::HeaderValue;
 use axum::response::IntoResponse;
 use axum::Json;
 use reqwest::Client;
@@ -26,6 +25,23 @@ pub(crate) fn find_web_fetch_in_response(
         }
     }
     None
+}
+
+/// Issue #75 / COR-07: report which target served the request and how many
+/// upstream models the fallback chain skipped, using the router's header contract
+/// so the two proxies cannot drift.
+fn insert_attempt_headers(
+    headers: &mut axum::http::HeaderMap,
+    openai_req: &openai::OpenAIRequest,
+    upstream_name: &str,
+    fallback_count: usize,
+) {
+    crate::provider::router::AttemptHeaders {
+        target: crate::provider::TargetKey::new(upstream_name, openai_req.model.clone()),
+        fallback_count: fallback_count as u32,
+        effort_effective: openai_req.reasoning_effort.clone(),
+    }
+    .insert(headers);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -80,7 +96,7 @@ pub(crate) async fn handle_non_streaming(
 
     loop {
         // === Resilient send with auto-retry on 429/400 ===
-        let openai_resp = resilient_send(
+        let (openai_resp, fallback_count) = resilient_send(
             &client,
             &config,
             &mut current_openai_req,
@@ -109,7 +125,7 @@ pub(crate) async fn handle_non_streaming(
             );
         }
 
-        let anthropic_resp = transform::openai_to_anthropic(
+        let (anthropic_resp, adapter_losses) = transform::openai_to_anthropic_with_losses(
             openai_resp,
             &original_req.model,
             Some(crate::proxy::token_scaling::TokenScalingParams {
@@ -117,6 +133,7 @@ pub(crate) async fn handle_non_streaming(
                 cc_context_window,
             }),
         )?;
+        crate::adapters::record_losses(crate::adapters::Dialect::ChatCompletions, &adapter_losses);
 
         // FIX 2: Check if context is nearly full after successful retry
 
@@ -160,15 +177,12 @@ pub(crate) async fn handle_non_streaming(
                 // WebFetch max retries reached — return as-is (tokens already scaled via transform)
                 let mut response = Json(anthropic_resp).into_response();
                 insert_ratelimit_headers(response.headers_mut(), available_permits, queue_depth);
-                // Issue #75: Expose actual upstream model
-                if let Ok(val) = HeaderValue::from_str(&current_openai_req.model) {
-                    response.headers_mut().insert("x-nexus-upstream-model", val);
-                }
-                if let Some(effort) = &current_openai_req.reasoning_effort {
-                    if let Ok(val) = HeaderValue::from_str(effort) {
-                        response.headers_mut().insert("x-nexus-effort-effective", val);
-                    }
-                }
+                insert_attempt_headers(
+                    response.headers_mut(),
+                    &current_openai_req,
+                    upstream_name,
+                    fallback_count,
+                );
                 // COR-24: effective context/output values and whether they are verified.
                 capability_report.insert_headers(response.headers_mut());
                 return Ok(response);
@@ -237,15 +251,12 @@ pub(crate) async fn handle_non_streaming(
         let final_output_tokens = anthropic_resp.usage.output_tokens;
         let mut response = Json(anthropic_resp).into_response();
         insert_ratelimit_headers(response.headers_mut(), available_permits, queue_depth);
-        // Issue #75: Expose actual upstream model
-        if let Ok(val) = HeaderValue::from_str(&current_openai_req.model) {
-            response.headers_mut().insert("x-nexus-upstream-model", val);
-        }
-        if let Some(effort) = &current_openai_req.reasoning_effort {
-            if let Ok(val) = HeaderValue::from_str(effort) {
-                response.headers_mut().insert("x-nexus-effort-effective", val);
-            }
-        }
+        insert_attempt_headers(
+            response.headers_mut(),
+            &current_openai_req,
+            upstream_name,
+            fallback_count,
+        );
         // COR-24: effective context/output values and whether they are verified.
         capability_report.insert_headers(response.headers_mut());
         // Issue #76: per-upstream-model metrics
@@ -353,6 +364,7 @@ mod tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            cors_allowed_origins: Vec::new(),
             edit_rescue_enabled: false,
         }
     }
@@ -436,5 +448,23 @@ mod tests {
             calibration.get("test-model") > 1.0,
             "500 real vs 100 estimated must raise the factor"
         );
+    }
+
+    #[test]
+    fn attempt_headers_report_target_fallback_and_effort() {
+        let openai_req: openai::OpenAIRequest = serde_json::from_value(serde_json::json!({
+            "model": "fallback-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high"
+        }))
+        .expect("valid OpenAI request");
+
+        let mut headers = axum::http::HeaderMap::new();
+        insert_attempt_headers(&mut headers, &openai_req, "bigmodel", 2);
+
+        assert_eq!(headers["x-nexus-target"], "bigmodel");
+        assert_eq!(headers["x-nexus-upstream-model"], "fallback-model");
+        assert_eq!(headers["x-nexus-fallback-count"], "2");
+        assert_eq!(headers["x-nexus-effort-effective"], "high");
     }
 }

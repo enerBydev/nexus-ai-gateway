@@ -404,6 +404,21 @@ pub fn anthropic_to_openai(
     let (temperature, top_p) =
         if activation.thinking.is_some() { (None, None) } else { (req.temperature, req.top_p) };
 
+    // COR-07: translate the client's tool_choice into the destination's vocabulary.
+    // The Anthropic dialect receives it verbatim (it is the native shape); OpenAI
+    // dialects get the Chat Completions shape plus parallel_tool_calls.
+    let (tool_choice, parallel_tool_calls) = match req.extra.get("tool_choice") {
+        Some(raw) if dialect_upstream == UpstreamType::Anthropic => (Some(raw.clone()), None),
+        Some(raw) => {
+            let (choice, loss) = crate::adapters::chat::tool_choice_to_chat(raw);
+            if let Some(loss) = loss {
+                crate::adapters::record_losses(crate::adapters::Dialect::ChatCompletions, &[loss]);
+            }
+            (choice.tool_choice, choice.parallel_tool_calls)
+        }
+        None => (None, None),
+    };
+
     Ok(TransformResult {
         request: openai::OpenAIRequest {
             model,
@@ -420,7 +435,8 @@ pub fn anthropic_to_openai(
                 None
             },
             tools,
-            tool_choice: None,
+            tool_choice,
+            parallel_tool_calls,
             // Issue #35 Bug E / #90-B / #101: chat_template_kwargs resolved per-model.
             // Only ChatTemplate mechanism produces Some — Mistral/Devstral get None.
             chat_template_kwargs: activation.chat_template_kwargs.clone(),
@@ -456,6 +472,10 @@ fn convert_message(
     let (messages, losses) = lower_message_to_openai(&ir, dialect, upstream)?;
     for loss in &losses {
         tracing::debug!(target: "nexus::ir", "{}", loss.describe());
+        crate::adapters::record_losses(
+            crate::adapters::Dialect::ChatCompletions,
+            &[crate::adapters::AdapterLoss::from_ir_loss(loss)],
+        );
     }
     Ok(messages)
 }
@@ -723,11 +743,29 @@ pub(crate) fn reasoning_response_block(
 
 /// Transform OpenAI response to Anthropic format
 /// Phase 6: Now receives original_model to preserve ClaudeModelID in response
+#[allow(dead_code)] // Compatibility wrapper; production uses the loss-reporting variant.
 pub fn openai_to_anthropic(
     resp: openai::OpenAIResponse,
     original_model: &str,
     scaling: Option<crate::proxy::token_scaling::TokenScalingParams>,
 ) -> ProxyResult<anthropic::AnthropicResponse> {
+    openai_to_anthropic_with_losses(resp, original_model, scaling).map(|(response, _)| response)
+}
+
+/// COR-07: same as [`openai_to_anthropic`] but also returns every piece of the
+/// upstream reply that could not be carried into the Anthropic response, so the
+/// caller can record them as metrics instead of losing them silently.
+pub fn openai_to_anthropic_with_losses(
+    resp: openai::OpenAIResponse,
+    original_model: &str,
+    scaling: Option<crate::proxy::token_scaling::TokenScalingParams>,
+) -> ProxyResult<(anthropic::AnthropicResponse, Vec<crate::adapters::AdapterLoss>)> {
+    use crate::adapters::{chat::ChatContent, AdapterLoss};
+
+    let mut losses = Vec::new();
+    if resp.choices.len() > 1 {
+        losses.push(AdapterLoss::ExtraChoices { dropped: resp.choices.len() - 1 });
+    }
     let choice = resp
         .choices
         .first()
@@ -747,123 +785,175 @@ pub fn openai_to_anthropic(
         }
     }
 
+    // The assistant `content` is a string or an array of typed parts.
+    let parsed = choice.message.content.as_ref().map(ChatContent::from_value).unwrap_or_default();
+
     // Add text content if present
-    if let Some(text) = &choice.message.content {
-        if !text.is_empty() {
+    if !parsed.text.is_empty() {
+        content.push(anthropic::ResponseContent::Text {
+            content_type: "text".to_string(),
+            text: parsed.text.clone(),
+        });
+    }
+    if !parsed.annotations.is_empty() {
+        // url_citation annotations have no Anthropic text-block field; the URLs are
+        // still visible in the text when the upstream inlined them.
+        losses.push(AdapterLoss::Citations);
+    }
+    if parsed.audio.is_some() {
+        losses.push(AdapterLoss::AudioContent);
+    }
+    if parsed.unknown_parts > 0 {
+        losses.push(AdapterLoss::UnsupportedBlock { block_type: "chat_content_part".to_string() });
+    }
+
+    // A refusal is a real turn outcome: carry its text and report `refusal` below.
+    let refusal_text = parsed.refusal.clone().or_else(|| choice.message.refusal.clone());
+    let has_refusal = refusal_text.as_ref().is_some_and(|r| !r.is_empty());
+    if let Some(refusal) = refusal_text {
+        if !refusal.is_empty() {
             content.push(anthropic::ResponseContent::Text {
                 content_type: "text".to_string(),
-                text: text.clone(),
+                text: refusal,
             });
         }
     }
 
-    // Add tool calls if present
-    if let Some(tool_calls) = &choice.message.tool_calls {
-        for (i, tool_call) in tool_calls.iter().enumerate() {
-            // COR-19: never coerce invalid arguments to `{}` — that hands CC a tool_use
-            // with empty input and can execute the wrong tool call. The one well-defined
-            // exception is an EMPTY string, which OpenAI-style upstreams emit for tools
-            // that take no parameters.
-            let raw_args = &tool_call.function.arguments;
-            let input: Value = if raw_args.trim().is_empty() {
-                json!({})
-            } else {
-                serde_json::from_str(raw_args).map_err(|e| {
-                    ProxyError::Transform(format!(
-                        "Tool call '{}' (id '{}') returned invalid JSON arguments: {} (raw: {})",
-                        tool_call.function.name,
-                        tool_call.id,
-                        e,
-                        crate::str_utils::safe_truncate(raw_args, 200)
-                    ))
-                })?
-            };
-
-            content.push(anthropic::ResponseContent::ToolUse {
-                content_type: "tool_use".to_string(),
-                // Issue #90: sanitize ids like `functions.Bash:0` to Anthropic's ^[A-Za-z0-9_-]+$.
-                id: crate::tool_id::sanitize_tool_id(&tool_call.id, i),
-                name: tool_call.function.name.clone(),
-                input,
-            });
+    // Add tool calls if present (modern tool_calls, then the legacy function_call).
+    let mut raw_calls: Vec<(String, String, String)> = choice
+        .message
+        .tool_calls
+        .as_ref()
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|c| (c.id.clone(), c.function.name.clone(), c.function.arguments.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if raw_calls.is_empty() {
+        if let Some(call) = &choice.message.function_call {
+            raw_calls.push((
+                format!("toolu_legacy_{}", content.len()),
+                call.name.clone(),
+                call.arguments.clone(),
+            ));
         }
+    }
+    for (i, (id, name, raw_args)) in raw_calls.iter().enumerate() {
+        // COR-19: never coerce invalid arguments to `{}` — that hands CC a tool_use
+        // with empty input and can execute the wrong tool call. The one well-defined
+        // exception is an EMPTY string, which OpenAI-style upstreams emit for tools
+        // that take no parameters.
+        let input: Value = if raw_args.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(raw_args).map_err(|e| {
+                ProxyError::Transform(format!(
+                    "Tool call '{}' (id '{}') returned invalid JSON arguments: {} (raw: {})",
+                    name,
+                    id,
+                    e,
+                    crate::str_utils::safe_truncate(raw_args, 200)
+                ))
+            })?
+        };
+
+        content.push(anthropic::ResponseContent::ToolUse {
+            content_type: "tool_use".to_string(),
+            // Issue #90: sanitize ids like `functions.Bash:0` to Anthropic's ^[A-Za-z0-9_-]+$.
+            id: crate::tool_id::sanitize_tool_id(id, i),
+            name: name.clone(),
+            input,
+        });
     }
 
     // Phase 4: Detect tool_calls to set stop_reason correctly
-    let has_tool_calls =
-        choice.message.tool_calls.as_ref().map(|tc| !tc.is_empty()).unwrap_or(false);
+    let has_tool_calls = !raw_calls.is_empty();
 
-    // COR-19: single source of truth for the mapping (also used by the streaming path).
-    // `finish_reason=length` wins over tool calls: the turn was truncated, so CC must
-    // see `max_tokens` (and continue/compact) instead of treating the partial tool
-    // call as a complete `tool_use` turn.
-    let stop_reason = map_stop_reason(choice.finish_reason.as_deref(), has_tool_calls);
+    // COR-19/COR-07: single source of truth for the mapping (also used by the
+    // streaming path). `finish_reason=length` wins over tool calls: the turn was
+    // truncated, so CC must see `max_tokens` (and continue/compact) instead of
+    // treating the partial tool call as a complete `tool_use` turn. A refusal wins
+    // over a tool call for the same reason: the turn was filtered.
+    let stop_reason = crate::adapters::chat::stop_reason(
+        choice.finish_reason.as_deref(),
+        has_tool_calls,
+        has_refusal,
+    );
 
-    Ok(anthropic::AnthropicResponse {
-        id: resp.id,
-        response_type: "message".to_string(),
-        role: "assistant".to_string(),
-        content,
-        model: original_model.to_string(), // Phase 6: preserve original ClaudeModelID
-        stop_reason,
-        stop_sequence: None,
-        usage: {
-            // Issue #119: usage is now Option (degenerate NIM 200s omit it). Default to 0.
-            let raw_input = resp.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-            let raw_output = resp.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-            // Issue #40: extract cached tokens from upstream when available.
-            // OpenAI-compatible APIs report prompt_tokens_details.cached_tokens;
-            // NIM/others omit it -> defaults to 0 (correct, no caching).
-            let raw_cached = resp
-                .usage
-                .as_ref()
-                .and_then(|u| u.prompt_tokens_details.as_ref())
-                .map(|d| d.cached_tokens)
-                .unwrap_or(0);
-            // Clamp cached to total prompt tokens (defensive: upstream should never
-            // report cached > prompt, but malformed responses must not inflate usage).
-            let raw_cached = raw_cached.min(raw_input);
-            // Non-cached portion: total prompt tokens minus cached tokens.
-            // In Anthropic format, input_tokens = fresh (non-cached) tokens only.
-            let raw_non_cached = raw_input - raw_cached;
-            if let Some(params) = scaling {
-                let scaled = crate::proxy::token_scaling::scale_token_usage(
-                    raw_non_cached,
-                    raw_output,
+    let mut usage = {
+        // Issue #119: usage is now Option (degenerate NIM 200s omit it). Default to 0.
+        let raw_input = resp.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+        let raw_output = resp.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+        // Issue #40: extract cached tokens from upstream when available.
+        // OpenAI-compatible APIs report prompt_tokens_details.cached_tokens;
+        // NIM/others omit it -> defaults to 0 (correct, no caching).
+        let raw_cached = resp
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .map(|d| d.cached_tokens)
+            .unwrap_or(0);
+        // Clamp cached to total prompt tokens (defensive: upstream should never
+        // report cached > prompt, but malformed responses must not inflate usage).
+        let raw_cached = raw_cached.min(raw_input);
+        // Non-cached portion: total prompt tokens minus cached tokens.
+        // In Anthropic format, input_tokens = fresh (non-cached) tokens only.
+        let raw_non_cached = raw_input - raw_cached;
+        if let Some(params) = scaling {
+            let scaled = crate::proxy::token_scaling::scale_token_usage(
+                raw_non_cached,
+                raw_output,
+                params.context_limit,
+                params.cc_context_window,
+                "transform",
+            );
+            let scaled_cache = if raw_cached > 0 {
+                crate::proxy::token_scaling::scale_token_usage(
+                    raw_cached,
+                    0,
                     params.context_limit,
                     params.cc_context_window,
-                    "transform",
-                );
-                let scaled_cache = if raw_cached > 0 {
-                    crate::proxy::token_scaling::scale_token_usage(
-                        raw_cached,
-                        0,
-                        params.context_limit,
-                        params.cc_context_window,
-                        "transform-cache",
-                    )
-                    .input
-                } else {
-                    0
-                };
-                anthropic::Usage {
-                    input_tokens: scaled.input,
-                    output_tokens: scaled.output,
-                    cache_creation_input_tokens: Some(0),
-                    cache_read_input_tokens: Some(scaled_cache),
-                    ..Default::default()
-                }
+                    "transform-cache",
+                )
+                .input
             } else {
-                anthropic::Usage {
-                    input_tokens: raw_non_cached,
-                    output_tokens: raw_output,
-                    cache_creation_input_tokens: Some(0),
-                    cache_read_input_tokens: Some(raw_cached),
-                    ..Default::default()
-                }
+                0
+            };
+            anthropic::Usage {
+                input_tokens: scaled.input,
+                output_tokens: scaled.output,
+                cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(scaled_cache),
+                ..Default::default()
             }
+        } else {
+            anthropic::Usage {
+                input_tokens: raw_non_cached,
+                output_tokens: raw_output,
+                cache_creation_input_tokens: Some(0),
+                cache_read_input_tokens: Some(raw_cached),
+                ..Default::default()
+            }
+        }
+    };
+    // The service tier that served the request is carried verbatim.
+    usage.service_tier = resp.service_tier.clone();
+
+    Ok((
+        anthropic::AnthropicResponse {
+            id: resp.id,
+            response_type: "message".to_string(),
+            role: "assistant".to_string(),
+            content,
+            model: original_model.to_string(), // Phase 6: preserve original ClaudeModelID
+            stop_reason,
+            stop_sequence: None,
+            usage,
         },
-    })
+        losses,
+    ))
 }
 
 /// Map OpenAI finish reason to Anthropic stop reason
@@ -873,21 +963,13 @@ pub fn openai_to_anthropic(
 /// `max_tokens` even when the model managed to emit a tool call before running out of
 /// budget: the arguments may be incomplete, so telling CC `tool_use` would make it
 /// execute a half-written call. Otherwise any tool call means `tool_use`.
+///
+/// COR-07: the decision itself lives in [`crate::adapters::chat::stop_reason`], shared
+/// with the streaming and batch response paths; this wrapper keeps the historical
+/// signature for callers that do not track refusals.
+#[allow(dead_code)] // Historical API kept for callers that do not track refusals.
 pub fn map_stop_reason(finish_reason: Option<&str>, has_tool_calls: bool) -> Option<String> {
-    if finish_reason == Some("length") {
-        return Some("max_tokens".to_string());
-    }
-    if has_tool_calls {
-        return Some("tool_use".to_string());
-    }
-    finish_reason.map(|r| {
-        match r {
-            "tool_calls" => "end_turn",
-            "stop" => "end_turn",
-            _ => "end_turn",
-        }
-        .to_string()
-    })
+    crate::adapters::chat::stop_reason(finish_reason, has_tool_calls, false)
 }
 
 #[cfg(test)]

@@ -49,6 +49,7 @@ mod tests {
             disable_thinking_models: Vec::new(),
             thinking_budget_tokens: None,
             max_request_body_bytes: 32 * 1024 * 1024,
+            cors_allowed_origins: Vec::new(),
             edit_rescue_enabled: false,
         }
     }
@@ -568,14 +569,18 @@ mod tests {
             created: 1234567890,
             model: "gpt-4".to_string(),
             system_fingerprint: None,
+            service_tier: None,
             choices: vec![crate::models::openai::Choice {
                 index: 0,
                 message: crate::models::openai::ChoiceMessage {
                     role: "assistant".to_string(),
-                    content: Some("Test response".to_string()),
+                    content: Some(json!("Test response")),
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
+                    function_call: None,
+                    refusal: None,
+                    audio: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -605,14 +610,18 @@ mod tests {
             created: 1234567890,
             model: "gpt-4".to_string(),
             system_fingerprint: None,
+            service_tier: None,
             choices: vec![crate::models::openai::Choice {
                 index: 0,
                 message: crate::models::openai::ChoiceMessage {
                     role: "assistant".to_string(),
-                    content: Some("Test response".to_string()),
+                    content: Some(json!("Test response")),
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
+                    function_call: None,
+                    refusal: None,
+                    audio: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -648,14 +657,18 @@ mod tests {
             created: 1234567890,
             model: "gpt-4".to_string(),
             system_fingerprint: None,
+            service_tier: None,
             choices: vec![crate::models::openai::Choice {
                 index: 0,
                 message: crate::models::openai::ChoiceMessage {
                     role: "assistant".to_string(),
-                    content: Some("Test response".to_string()),
+                    content: Some(json!("Test response")),
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
+                    function_call: None,
+                    refusal: None,
+                    audio: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -940,14 +953,18 @@ mod tests {
             created: 1234567890,
             model: "gpt-4".to_string(),
             system_fingerprint: None,
+            service_tier: None,
             choices: vec![crate::models::openai::Choice {
                 index: 0,
                 message: crate::models::openai::ChoiceMessage {
                     role: "assistant".to_string(),
-                    content: Some("Test".to_string()),
+                    content: Some(json!("Test")),
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
+                    function_call: None,
+                    refusal: None,
+                    audio: None,
                 },
                 finish_reason: Some("stop".to_string()),
             }],
@@ -1040,6 +1057,7 @@ mod tests {
             created: 0,
             model: "gpt-4".to_string(),
             system_fingerprint: None,
+            service_tier: None,
             choices: vec![crate::models::openai::Choice {
                 index: 0,
                 message: crate::models::openai::ChoiceMessage {
@@ -1055,6 +1073,9 @@ mod tests {
                     }]),
                     reasoning_content: None,
                     reasoning: None,
+                    function_call: None,
+                    refusal: None,
+                    audio: None,
                 },
                 finish_reason: finish_reason.map(str::to_string),
             }],
@@ -1409,5 +1430,89 @@ mod tests {
         assert_eq!(ids[0], ("assistant".to_string(), vec!["call_a".to_string()]));
         assert_eq!(ids[1], ("tool".to_string(), vec!["call_b".to_string()]));
         assert_eq!(ids[2], ("assistant".to_string(), vec!["call_c".to_string()]));
+    }
+
+    // =========================================================================
+    // COR-07: golden fixtures for the OpenAI Chat Completions adapter
+    // =========================================================================
+
+    fn chat_fixture(name: &str) -> serde_json::Value {
+        let raw = match name {
+            "chat_request.anthropic.json" => {
+                include_str!("adapters/fixtures/chat_request.anthropic.json")
+            }
+            "chat_request.openai.golden.json" => {
+                include_str!("adapters/fixtures/chat_request.openai.golden.json")
+            }
+            "chat_response.openai.json" => {
+                include_str!("adapters/fixtures/chat_response.openai.json")
+            }
+            "chat_response.anthropic.golden.json" => {
+                include_str!("adapters/fixtures/chat_response.anthropic.golden.json")
+            }
+            other => panic!("no Chat fixture named {other}"),
+        };
+        serde_json::from_str(raw).expect("fixture is valid JSON")
+    }
+
+    /// NIM upstream with one route so the request golden is fully deterministic.
+    fn chat_fixture_config() -> Config {
+        let mut config = test_config();
+        config.model_map.insert(
+            "claude-sonnet-4-6".to_string(),
+            ModelRoute {
+                upstream_name: "default".to_string(),
+                target_model: "test-model".to_string(),
+                thinking_mechanism: None,
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn chat_request_fixture_matches_the_golden_openai_request() {
+        let req: AnthropicRequest =
+            serde_json::from_value(chat_fixture("chat_request.anthropic.json"))
+                .expect("fixture is a valid Anthropic request");
+
+        let result = anthropic_to_openai(req, &chat_fixture_config(), "default")
+            .expect("transform succeeds");
+        let body = serde_json::to_value(&result.request).expect("serialize request");
+
+        assert_eq!(body, chat_fixture("chat_request.openai.golden.json"));
+    }
+
+    /// Replace NEXUS provenance tokens (HMAC over a per-process secret) so the golden
+    /// compares structure while the signature stays non-deterministic by design.
+    fn normalize_provenance(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) if s.starts_with("nexus:v1:") => {
+                *s = "<provenance>".to_string();
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(normalize_provenance),
+            serde_json::Value::Object(map) => map.values_mut().for_each(normalize_provenance),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn chat_response_fixture_matches_the_golden_anthropic_response() {
+        use crate::transform::openai_to_anthropic_with_losses;
+
+        let upstream: crate::models::openai::OpenAIResponse =
+            serde_json::from_value(chat_fixture("chat_response.openai.json"))
+                .expect("fixture is a valid Chat Completions response");
+
+        let (response, losses) =
+            openai_to_anthropic_with_losses(upstream, "claude-sonnet-4-6", None)
+                .expect("response adapts");
+
+        let mut actual = serde_json::to_value(&response).expect("serialize response");
+        normalize_provenance(&mut actual);
+        assert_eq!(actual, chat_fixture("chat_response.anthropic.golden.json"));
+
+        let mut labels: Vec<_> = losses.iter().map(|l| l.label()).collect();
+        labels.sort_unstable();
+        assert_eq!(labels, vec!["citations", "extra_choices"]);
     }
 }
