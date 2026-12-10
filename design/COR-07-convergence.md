@@ -153,7 +153,7 @@ variant alone would be a lie:
    would each need a Responses arm (and a provider implementation).
 
 Wiring it safely means a new send/decode branch in `retry.rs`/`streaming.rs`,
-which is exactly the handler rewrite the provider front defers. The automated
+which is exactly the handler rewrite the provider front defers. The documented
 allow in `adapters/responses.rs` is the acceptance criterion for that future
 change.
 
