@@ -1,4 +1,5 @@
 mod access_control;
+mod adapters;
 mod auth;
 mod capabilities;
 mod circuit_breaker;

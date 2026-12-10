@@ -1256,6 +1256,7 @@ mod fallback_tests {
             stream_options: None,
             tools: None,
             tool_choice: None,
+            parallel_tool_calls: None,
             chat_template_kwargs: None,
             reasoning_effort: None,
             thinking: None,

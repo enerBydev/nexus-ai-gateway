@@ -109,7 +109,7 @@ pub(crate) async fn handle_non_streaming(
             );
         }
 
-        let anthropic_resp = transform::openai_to_anthropic(
+        let (anthropic_resp, adapter_losses) = transform::openai_to_anthropic_with_losses(
             openai_resp,
             &original_req.model,
             Some(crate::proxy::token_scaling::TokenScalingParams {
@@ -117,6 +117,7 @@ pub(crate) async fn handle_non_streaming(
                 cc_context_window,
             }),
         )?;
+        crate::adapters::record_losses(crate::adapters::Dialect::ChatCompletions, &adapter_losses);
 
         // FIX 2: Check if context is nearly full after successful retry
 
