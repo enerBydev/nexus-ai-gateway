@@ -20,6 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.29.0] - 2026-12-10
+
+### Added
+- Canonical message IR with lossless Anthropic round-trip (COR-25)
+
+### Changed
+- Normalize the Rust policy and publish .env.example
+
+### Fixed
+- Treat upstream usage as authoritative for accounting (COR-26)
+- Normalize reasoning deltas with ReasoningTransducer (COR-15)
+- Retire the advertised daemon mode and make status/stop honest
+- Make MODEL_MAP keys reversible for dotted model ids
+- Buffer diagnostics emitted before tracing starts
+- Resolve per provider+model context/output/price with provenance (COR-24)
+- Reload from one atomic snapshot shared with startup
+- Probe each provider in its own dialect, in parallel, after bind (COR-18)
+- Register any UPSTREAM_<NAME>_* upstream generically (COR-17)
+
+---
+
 ## [0.28.14] - 2026-12-09
 
 ### Changed
