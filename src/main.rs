@@ -1,5 +1,6 @@
 mod access_control;
 mod auth;
+mod capabilities;
 mod circuit_breaker;
 mod cli;
 mod config;
@@ -406,15 +407,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         config.cb_recovery_secs,
     );
 
-    // Issue #69: Startup model health check — probe each configured upstream model.
-    // Runs AFTER config + client are built, BEFORE server starts listening.
-    // Warns on failure but never blocks startup (operator may have partial fleet).
-    if config.disable_health_check {
-        tracing::info!("[HEALTH] Startup health check disabled (DISABLE_HEALTH_CHECK=true)");
-    } else {
-        let health_results = health::check_model_health(&config, &client).await;
-        health::log_health_summary(&health_results);
-    }
+    // Issue #69: Startup model health check is scheduled AFTER the listeners are
+    // bound (see below) so it can never delay accepting requests.
 
     // Save CLI flags for hot-reload
     let cli_debug = config.debug;
@@ -472,7 +466,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         .route("/health", axum::routing::get(health_handler))
         .merge(messages)
         .layer(Extension(config.clone()))
-        .layer(Extension(client))
+        .layer(Extension(client.clone()))
         .layer(Extension(model_cache))
         .layer(Extension(model_semaphores))
         .layer(Extension(calibration_factors))
@@ -576,6 +570,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     tracing::info!("Listening on {}", addr);
     tracing::info!("Admin listener on {} (/metrics, /analytics)", admin_addr);
     tracing::info!("Proxy ready to accept requests");
+
+    // COR-18: probe upstreams in the background, in parallel, AFTER the listeners are
+    // bound. Health is informational only: a slow or dead upstream must never delay
+    // startup, and each probe uses its own upstream's dialect.
+    if config.load().disable_health_check {
+        tracing::info!("[HEALTH] Startup health check disabled (DISABLE_HEALTH_CHECK=true)");
+    } else {
+        let health_config = config.load_full();
+        let health_client = client.clone();
+        tokio::spawn(async move {
+            let results = health::check_model_health(&health_config, &health_client).await;
+            health::log_health_summary(&results);
+        });
+    }
+
     {
         let cfg = config.load();
         tracing::info!(

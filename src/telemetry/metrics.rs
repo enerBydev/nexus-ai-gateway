@@ -150,6 +150,67 @@ pub fn record_first_byte_timeout(upstream_model: &str, upstream_name: &str, outc
     .increment(1);
 }
 
+/// COR-24: expose the effective capability values per request. Gauges are labelled by
+/// the bounded model label, the configured upstream name and a `kind` from a fixed set,
+/// so the series stay bounded. `context_source` distinguishes an operator override, a
+/// catalog guess, a probe and a fallback; `verified` is 1 only for live-confirmed data.
+pub fn record_effective_capabilities(report: &crate::capabilities::CapabilityReport) {
+    let model = model_label(&report.model);
+    let upstream = report.upstream_name.clone();
+
+    gauge!(
+        "nexus_model_capabilities",
+        "model" => model.clone(),
+        "upstream" => upstream.clone(),
+        "kind" => "context_limit",
+        "source" => report.context_source.as_str(),
+    )
+    .set(report.context_limit as f64);
+
+    gauge!(
+        "nexus_model_capabilities",
+        "model" => model.clone(),
+        "upstream" => upstream.clone(),
+        "kind" => "cc_context_window",
+        "source" => "effective",
+    )
+    .set(report.cc_context_window as f64);
+
+    gauge!(
+        "nexus_model_capabilities",
+        "model" => model.clone(),
+        "upstream" => upstream.clone(),
+        "kind" => "context_verified",
+        "source" => report.context_source.as_str(),
+    )
+    .set(if report.context_is_verified() { 1.0 } else { 0.0 });
+
+    if let Some(max_output) = report.max_output_tokens {
+        gauge!(
+            "nexus_model_capabilities",
+            "model" => model.clone(),
+            "upstream" => upstream.clone(),
+            "kind" => "max_output_tokens",
+            "source" => report.verification.as_str(),
+        )
+        .set(max_output as f64);
+    }
+
+    if let Some(pricing) = report.pricing {
+        for (direction, value) in
+            [("input", pricing.input_usd_per_mtok), ("output", pricing.output_usd_per_mtok)]
+        {
+            gauge!(
+                "nexus_model_catalog_price_usd_per_mtok",
+                "model" => model.clone(),
+                "upstream" => upstream.clone(),
+                "direction" => direction,
+            )
+            .set(value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +243,19 @@ mod tests {
     fn record_unique_users_does_not_panic() {
         record_unique_users(42);
         record_unique_users(0);
+    }
+
+    #[test]
+    fn record_effective_capabilities_does_not_panic() {
+        let report = crate::capabilities::CapabilityReport::resolve(
+            crate::config::UpstreamType::NIM,
+            "default",
+            "meta/llama-3-70b-instruct",
+            200_000,
+            180_000,
+            crate::capabilities::ContextSource::Fallback,
+        );
+        record_effective_capabilities(&report);
     }
 
     #[test]

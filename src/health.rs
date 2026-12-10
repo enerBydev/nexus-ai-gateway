@@ -1,13 +1,17 @@
-//! Startup model health-check (Issue #69).
+//! Startup model health-check (Issue #69, COR-18).
 //!
-//! Probes every configured upstream model with a minimal chat completion
-//! request at startup.  Results are logged at INFO level; failures WARN
-//! but never abort the process — the operator may intentionally run with
-//! a partial fleet.
+//! Probes every configured upstream model with a minimal request at startup.
+//! Results are logged at INFO level; failures WARN but never abort the process
+//! the operator may intentionally run with a partial fleet.
+//!
+//! COR-18: each probe speaks the dialect of the upstream it targets (Anthropic
+//! Messages vs OpenAI Chat Completions), probes run in parallel, and `main`
+//! spawns them in the background AFTER the listeners are bound so a slow or
+//! dead upstream can never delay accepting requests.
 
-use crate::config::Config;
+use crate::config::{Config, UpstreamType};
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Result of a single model health probe.
@@ -28,109 +32,176 @@ pub enum HealthStatus {
     Skipped(String),
 }
 
+/// One upstream:model pair to probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub upstream_name: String,
+    pub target_model: String,
+    pub display_id: String,
+}
+
+/// Dialect-specific probe request. Pure data so URL/header/body construction is
+/// testable without touching the network.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: serde_json::Value,
+}
+
+impl ProbeRequest {
+    /// Header value for `name` (case-insensitive), for tests and logging.
+    #[cfg(test)]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 /// Health-check probe timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Run health checks against all configured model mappings.
-///
-/// Iterates `config.model_map`, deduplicates by (upstream_name, target_model),
-/// and sends a minimal OpenAI-format chat completion to each.
-/// Returns one [`ModelHealthResult`] per unique target; never panics or aborts.
-pub async fn check_model_health(config: &Config, client: &Client) -> Vec<ModelHealthResult> {
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
-
+/// Plan the probes deterministically: one per unique (upstream, target model),
+/// sorted by upstream then model so the log order is stable across the
+/// unordered `model_map` HashMap. With no model mappings, the default upstream
+/// is probed once.
+pub fn plan_probes(config: &Config) -> Vec<ProbeTarget> {
+    let mut by_pair: HashMap<(String, String), Vec<String>> = HashMap::new();
     for (claude_id, route) in &config.model_map {
-        let dedup_key = format!("{}:{}", route.upstream_name, route.target_model);
-        if !seen.insert(dedup_key) {
-            continue; // already probed this upstream:model pair
-        }
-
-        let api_key = config.get_upstream_key(&route.upstream_name);
-        if api_key.is_none() {
-            results.push(ModelHealthResult {
-                model_id: format!("{} -> {}", claude_id, route.target_model),
-                upstream_name: route.upstream_name.clone(),
-                status: HealthStatus::Skipped("no API key configured".into()),
-                latency_ms: 0,
-            });
-            continue;
-        }
-
-        let url = config.get_upstream_url(&route.upstream_name);
-        let result = probe_model(
-            client,
-            &url,
-            api_key.as_deref().unwrap_or_default(),
-            &route.target_model,
-            &format!("{} -> {}", claude_id, route.target_model),
-            &route.upstream_name,
-        )
-        .await;
-        results.push(result);
+        by_pair
+            .entry((route.upstream_name.clone(), route.target_model.clone()))
+            .or_default()
+            .push(claude_id.clone());
     }
 
-    // If no model_map entries, probe the default upstream with a generic model
-    if config.model_map.is_empty() {
-        let url = config.get_upstream_url("default");
-        let api_key = config.get_upstream_key("default");
-        if let Some(ref key) = api_key {
-            let result =
-                probe_model(client, &url, key, "default", "default upstream", "default").await;
-            results.push(result);
-        } else {
-            results.push(ModelHealthResult {
-                model_id: "default upstream".into(),
-                upstream_name: "default".into(),
-                status: HealthStatus::Skipped("no API key configured".into()),
-                latency_ms: 0,
-            });
-        }
+    let mut targets: Vec<ProbeTarget> = by_pair
+        .into_iter()
+        .map(|((upstream_name, target_model), mut claude_ids)| {
+            claude_ids.sort();
+            ProbeTarget {
+                upstream_name,
+                display_id: format!("{} -> {}", claude_ids[0], target_model),
+                target_model,
+            }
+        })
+        .collect();
+
+    if targets.is_empty() {
+        targets.push(ProbeTarget {
+            upstream_name: "default".into(),
+            target_model: "default".into(),
+            display_id: "default upstream".into(),
+        });
     }
 
-    results
+    targets.sort_by(|a, b| {
+        (&a.upstream_name, &a.target_model).cmp(&(&b.upstream_name, &b.target_model))
+    });
+    targets
 }
 
-/// Send a minimal chat completion probe to a single model.
-async fn probe_model(
-    client: &Client,
-    url: &str,
+/// Build the probe request for one target using that upstream's real dialect.
+///
+/// Anthropic Messages takes `x-api-key` + `anthropic-version` and a
+/// `/v1/messages` body without `stream`; OpenAI-compatible upstreams (NIM,
+/// OpenAI, OpenRouter) take a Bearer token and `/v1/chat/completions`.
+pub fn build_probe_request(
+    upstream_type: UpstreamType,
+    base_url: &str,
     api_key: &str,
-    upstream_model: &str,
-    display_id: &str,
-    upstream_name: &str,
-) -> ModelHealthResult {
-    let body = serde_json::json!({
-        "model": upstream_model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-        "stream": false
+    target_model: &str,
+) -> ProbeRequest {
+    let base = base_url.trim_end_matches('/');
+    match upstream_type {
+        UpstreamType::Anthropic => ProbeRequest {
+            url: format!("{base}/v1/messages"),
+            headers: vec![
+                ("x-api-key".to_string(), api_key.to_string()),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
+            ],
+            body: serde_json::json!({
+                "model": target_model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "ping"}],
+            }),
+        },
+        UpstreamType::NIM | UpstreamType::OpenAI | UpstreamType::OpenRouter => ProbeRequest {
+            url: format!("{base}/v1/chat/completions"),
+            headers: vec![
+                ("authorization".to_string(), format!("Bearer {api_key}")),
+                ("content-type".to_string(), "application/json".to_string()),
+            ],
+            body: serde_json::json!({
+                "model": target_model,
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_tokens": 1,
+                "stream": false,
+            }),
+        },
+    }
+}
+
+/// Run health checks against all configured model mappings in parallel.
+///
+/// Every probe is independent, so `join_all` overlaps their timeouts instead
+/// of paying `PROBE_TIMEOUT` per model. Order of the results matches
+/// [`plan_probes`]. Never panics or aborts.
+pub async fn check_model_health(config: &Config, client: &Client) -> Vec<ModelHealthResult> {
+    let probes = plan_probes(config).into_iter().map(|target| {
+        let api_key = config.get_upstream_key(&target.upstream_name);
+        let upstream_type = config.get_upstream_type(&target.upstream_name);
+        let base_url = config
+            .upstreams
+            .get(&target.upstream_name)
+            .or_else(|| config.upstreams.get("default"))
+            .map(|u| u.base_url.clone())
+            .unwrap_or_else(|| config.base_url.clone());
+        let client = client.clone();
+
+        async move {
+            let Some(api_key) = api_key else {
+                return ModelHealthResult {
+                    model_id: target.display_id.clone(),
+                    upstream_name: target.upstream_name.clone(),
+                    status: HealthStatus::Skipped("no API key configured".into()),
+                    latency_ms: 0,
+                };
+            };
+            let request =
+                build_probe_request(upstream_type, &base_url, &api_key, &target.target_model);
+            probe_model(&client, request, &target).await
+        }
     });
 
+    futures::future::join_all(probes).await
+}
+
+/// Send one prepared probe and classify the outcome.
+async fn probe_model(
+    client: &Client,
+    request: ProbeRequest,
+    target: &ProbeTarget,
+) -> ModelHealthResult {
     let start = Instant::now();
 
-    let resp = client
-        .post(url)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .timeout(PROBE_TIMEOUT)
-        .json(&body)
-        .send()
-        .await;
+    let mut builder = client.post(&request.url).timeout(PROBE_TIMEOUT).json(&request.body);
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    let resp = builder.send().await;
 
     let latency_ms = start.elapsed().as_millis() as u64;
 
     match resp {
-        Ok(response) => {
-            let status_code = response.status().as_u16();
-            let health_status = classify_probe_response(status_code);
-            ModelHealthResult {
-                model_id: display_id.to_string(),
-                upstream_name: upstream_name.to_string(),
-                status: health_status,
-                latency_ms,
-            }
-        }
+        Ok(response) => ModelHealthResult {
+            model_id: target.display_id.clone(),
+            upstream_name: target.upstream_name.clone(),
+            status: classify_probe_response(response.status().as_u16()),
+            latency_ms,
+        },
         Err(e) => {
             let status = if e.is_timeout() {
                 HealthStatus::Timeout
@@ -140,8 +211,8 @@ async fn probe_model(
                 HealthStatus::Unhealthy(format!("request failed: {e}"))
             };
             ModelHealthResult {
-                model_id: display_id.to_string(),
-                upstream_name: upstream_name.to_string(),
+                model_id: target.display_id.clone(),
+                upstream_name: target.upstream_name.clone(),
                 status,
                 latency_ms,
             }
@@ -225,6 +296,36 @@ pub fn log_health_summary(results: &[ModelHealthResult]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ModelRoute;
+
+    fn test_config() -> Config {
+        let mut config = Config::minimal_for_tests();
+        config.upstreams.insert(
+            "default".into(),
+            crate::config::UpstreamConfig {
+                base_url: "http://default:8315".into(),
+                api_key: Some("default-key".into()),
+                upstream_type: None,
+            },
+        );
+        config.upstreams.insert(
+            "native".into(),
+            crate::config::UpstreamConfig {
+                base_url: "http://anthropic-upstream:9000/".into(),
+                api_key: Some("anthropic-key".into()),
+                upstream_type: Some(UpstreamType::Anthropic),
+            },
+        );
+        config
+    }
+
+    fn route(upstream: &str, model: &str) -> ModelRoute {
+        ModelRoute {
+            upstream_name: upstream.into(),
+            target_model: model.into(),
+            thinking_mechanism: None,
+        }
+    }
 
     #[test]
     fn classify_200_is_healthy() {
@@ -288,6 +389,85 @@ mod tests {
         assert_eq!(HealthStatus::Timeout, HealthStatus::Timeout);
         assert_ne!(HealthStatus::Healthy, HealthStatus::Timeout);
         assert_ne!(HealthStatus::Unhealthy("a".into()), HealthStatus::Unhealthy("b".into()));
+    }
+
+    // =========================================================================
+    // COR-18: dialect-aware, deterministic probe planning
+    // =========================================================================
+
+    #[test]
+    fn probe_anthropic_dialect_uses_messages_api() {
+        let req = build_probe_request(
+            UpstreamType::Anthropic,
+            "http://anthropic:9000/",
+            "sk-ant",
+            "claude-opus",
+        );
+        assert_eq!(req.url, "http://anthropic:9000/v1/messages");
+        assert_eq!(req.header("x-api-key"), Some("sk-ant"));
+        assert_eq!(req.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(req.header("authorization"), None, "Anthropic uses x-api-key");
+        assert_eq!(req.body["model"], "claude-opus");
+        assert_eq!(req.body["max_tokens"], 1);
+        assert!(req.body.get("stream").is_none(), "Messages API probe omits stream");
+    }
+
+    #[test]
+    fn probe_openai_dialects_use_chat_completions() {
+        for upstream_type in [UpstreamType::NIM, UpstreamType::OpenAI, UpstreamType::OpenRouter] {
+            let req = build_probe_request(upstream_type, "http://up:1", "sk-x", "m");
+            assert_eq!(req.url, "http://up:1/v1/chat/completions", "{upstream_type}");
+            assert_eq!(
+                req.header("authorization"),
+                Some("Bearer sk-x"),
+                "{upstream_type} must use Bearer auth"
+            );
+            assert_eq!(req.header("x-api-key"), None, "{upstream_type}");
+            assert_eq!(req.body["stream"], false);
+        }
+    }
+
+    #[test]
+    fn plan_dedupes_pairs_and_is_sorted() {
+        let mut config = test_config();
+        // Insert in reverse order: the plan must still come out sorted.
+        config.model_map.insert("claude-z".into(), route("native", "z-model"));
+        config.model_map.insert("claude-b".into(), route("default", "b-model"));
+        config.model_map.insert("claude-a".into(), route("default", "a-model"));
+        // Same (upstream, model) pair as claude-b: deduplicated.
+        config.model_map.insert("claude-b2".into(), route("default", "b-model"));
+
+        let plan = plan_probes(&config);
+        let pairs: Vec<_> =
+            plan.iter().map(|t| (t.upstream_name.as_str(), t.target_model.as_str())).collect();
+        assert_eq!(plan.len(), 3, "duplicate upstream:model pairs are probed once");
+        assert_eq!(
+            pairs,
+            vec![("default", "a-model"), ("default", "b-model"), ("native", "z-model")]
+        );
+        // Deterministic display id: the smallest mapped Claude alias for the pair.
+        assert_eq!(plan[1].display_id, "claude-b -> b-model");
+    }
+
+    #[test]
+    fn plan_empty_model_map_probes_default() {
+        let config = test_config();
+        let plan = plan_probes(&config);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].upstream_name, "default");
+        assert_eq!(plan[0].target_model, "default");
+    }
+
+    #[test]
+    fn plan_keeps_upstream_association() {
+        let mut config = test_config();
+        config.model_map.insert("claude-a".into(), route("native", "claude-opus"));
+        config.model_map.insert("claude-b".into(), route("default", "claude-opus"));
+        let plan = plan_probes(&config);
+        // Same model id on two providers stays two probes: capabilities are per provider.
+        assert_eq!(plan.len(), 2);
+        assert!(plan.iter().any(|t| t.upstream_name == "native"));
+        assert!(plan.iter().any(|t| t.upstream_name == "default"));
     }
 
     #[test]

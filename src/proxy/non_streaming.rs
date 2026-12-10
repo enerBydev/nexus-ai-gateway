@@ -40,6 +40,8 @@ pub(crate) async fn handle_non_streaming(
     context_limit: u32,     // FIX 6: for token_scaling
     cc_context_window: u32, // Issue #28: resolved dynamically
     client_headers: crate::proxy::headers::ClientHeaders,
+    // COR-24: effective capability values (context/output/price provenance) for headers.
+    capability_report: crate::capabilities::CapabilityReport,
 ) -> ProxyResult<axum::response::Response> {
     // ╔═══════════════════════════════════════════╗
     // ║ Concurrency Shield: acquire model permit ║
@@ -152,6 +154,8 @@ pub(crate) async fn handle_non_streaming(
                         response.headers_mut().insert("x-nexus-effort-effective", val);
                     }
                 }
+                // COR-24: effective context/output values and whether they are verified.
+                capability_report.insert_headers(response.headers_mut());
                 return Ok(response);
             }
 
@@ -227,6 +231,8 @@ pub(crate) async fn handle_non_streaming(
                 response.headers_mut().insert("x-nexus-effort-effective", val);
             }
         }
+        // COR-24: effective context/output values and whether they are verified.
+        capability_report.insert_headers(response.headers_mut());
         // Issue #76: per-upstream-model metrics
         crate::telemetry::metrics::record_upstream_request(
             &current_openai_req.model,

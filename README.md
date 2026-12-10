@@ -259,7 +259,8 @@ Resolution priority (highest → lowest):
 1. `CC_MODEL_CONTEXT_WINDOWS` per-model entry for the requested model
 2. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (set automatically by Claude Code)
 3. `CC_CONTEXT_WINDOW` (manual global override)
-4. `200_000` default
+4. Capability registry entry for the routed upstream model (an *unverified* catalog value may only tighten the `200_000` default, never widen it)
+5. `200_000` default
 
 #### Advanced
 
@@ -274,12 +275,14 @@ Resolution priority (highest → lowest):
 
 #### Additional Upstreams
 
+Any upstream is registered generically from `UPSTREAM_<NAME>_BASE_URL`; `default` keeps using `UPSTREAM_BASE_URL`. `bigmodel` and `cf` are ordinary names (their existing keys keep working unchanged).
+
 | Variable | Description |
 |----------|-------------|
-| `UPSTREAM_BIGMODEL_BASE_URL` | BigModel endpoint |
-| `UPSTREAM_BIGMODEL_API_KEY` | BigModel API key |
-| `UPSTREAM_CF_BASE_URL` | Cloudflare endpoint |
-| `UPSTREAM_CF_API_KEY` | Cloudflare API key |
+| `UPSTREAM_<NAME>_BASE_URL` | Endpoint for upstream `<name>` (registers it) |
+| `UPSTREAM_<NAME>_API_KEY` | API key (wins over the file variant) |
+| `UPSTREAM_<NAME>_API_KEY_FILE` | File containing the API key |
+| `UPSTREAM_<NAME>_TYPE` | Per-upstream dialect (`anthropic`, `nim`, `openai`, `openrouter`); defaults to `NEXUS_UPSTREAM_TYPE` |
 
 ### Config File Search Order
 
@@ -304,10 +307,16 @@ Resolution priority (highest → lowest):
 | Header | Description |
 |--------|-------------|
 | `x-nexus-upstream-model` | The actual upstream model ID that served the request (Issue #75). Sent on every `/v1/messages` response, streaming and non-streaming. Claude Code still sees the original Claude model alias in the response body — model identity preservation is unchanged; this header is purely for operator visibility. |
+| `x-nexus-context-limit` | Effective upstream context limit used for this request. |
+| `x-nexus-context-source` | Where it came from: `override` (`MODEL_LIMIT_OVERRIDES`), `catalog` (capability registry), `probed` or `fallback`. |
+| `x-nexus-context-verified` | `true` only when the capability data was confirmed against a live upstream; `false` for catalog/fallback guesses. |
+| `x-nexus-cc-context-window` | Effective Claude Code context window after overhead resolution. |
+| `x-nexus-max-output` | Cataloged maximum output tokens for the upstream model, when known. |
+| `x-nexus-catalog-input-price-usd-per-mtok` / `x-nexus-catalog-output-price-usd-per-mtok` | Catalog price per million tokens, when known. This is catalog data, **not** an invoice. |
 | `x-ratelimit-remaining` | Available concurrency permits for the request's model, captured at acquisition time. |
 | `x-ratelimit-queue-depth` | Number of requests queued for the model's semaphore, captured at acquisition time. |
 
-`/metrics` also exposes per-upstream-model series (Issue #76), labeled by `upstream_model` and `upstream_name`: `nexus_upstream_requests_total`, `nexus_upstream_duration_seconds`, `nexus_upstream_errors_total`, and `nexus_upstream_tokens_total`.
+`/metrics` also exposes per-upstream-model series (Issue #76), labeled by `upstream_model` and `upstream_name`: `nexus_upstream_requests_total`, `nexus_upstream_duration_seconds`, `nexus_upstream_errors_total`, and `nexus_upstream_tokens_total`. Capability values are exported as `nexus_model_capabilities` (labels `model`, `upstream`, `kind`, `source`) and catalog prices as `nexus_model_catalog_price_usd_per_mtok` (labels `model`, `upstream`, `direction`).
 
 ---
 

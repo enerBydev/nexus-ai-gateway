@@ -101,6 +101,8 @@ pub(crate) async fn handle_streaming(
     _circuit_breaker: &crate::proxy::concurrency::CircuitBreaker,
     shutdown_token: CancellationToken,
     client_headers: crate::proxy::headers::ClientHeaders,
+    // COR-24: effective capability values (context/output/price provenance) for headers.
+    capability_report: crate::capabilities::CapabilityReport,
 ) -> ProxyResult<Response> {
     let acquire_result = acquire_model_permit(
         &model_semaphores,
@@ -178,6 +180,8 @@ pub(crate) async fn handle_streaming(
             headers.insert("x-nexus-effort-effective", val);
         }
     }
+    // COR-24: effective context/output values and whether they are verified.
+    capability_report.insert_headers(&mut headers);
     // Issue #76: per-upstream-model request metric.
     crate::telemetry::metrics::record_upstream_request(&nim_model_name, upstream_name, true);
     // Issue #59: backpressure headers on successful responses too, so CC can

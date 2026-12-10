@@ -337,6 +337,58 @@ impl Config {
         map
     }
 
+    /// Parse the generic per-upstream registry from `UPSTREAM_<NAME>_*` keys (COR-17).
+    ///
+    /// A name is registered only when `UPSTREAM_<NAME>_BASE_URL` is present and non-empty.
+    /// Optional companions: `_API_KEY` (wins over `_API_KEY_FILE`, Issue #115) and `_TYPE`
+    /// (invalid values are ignored, leaving the upstream on the global type). Names are
+    /// lowercased so `MODEL_MAP_*` route values match the `upstreams` keys.
+    fn parse_named_upstreams(data: &HashMap<String, String>) -> HashMap<String, UpstreamConfig> {
+        let mut upstreams = HashMap::new();
+
+        for (key, base_url) in data {
+            let Some(raw_name) =
+                key.strip_prefix("UPSTREAM_").and_then(|rest| rest.strip_suffix("_BASE_URL"))
+            else {
+                continue;
+            };
+            let name = raw_name.trim().to_ascii_lowercase();
+            // "" is `UPSTREAM_BASE_URL` (the default upstream); `default` is reserved too.
+            if name.is_empty() || name == "default" || base_url.trim().is_empty() {
+                continue;
+            }
+
+            let env_name = name.to_ascii_uppercase();
+            let upstream_type = match Self::get_from_map(data, &format!("UPSTREAM_{env_name}_TYPE"))
+            {
+                Some(raw) => match raw.parse::<UpstreamType>() {
+                    Ok(t) => Some(t),
+                    Err(_) => {
+                        tracing::warn!("[WARN] Invalid UPSTREAM_{env_name}_TYPE: '{}'", raw);
+                        None
+                    }
+                },
+                None => None,
+            };
+            let api_key = Self::resolve_secret(
+                Self::get_from_map(data, &format!("UPSTREAM_{env_name}_API_KEY")),
+                Self::get_from_map(data, &format!("UPSTREAM_{env_name}_API_KEY_FILE")),
+            );
+
+            tracing::info!(
+                "[PIN] Upstream '{}' configured [type={}]",
+                name,
+                upstream_type.map(|t| t.to_string()).unwrap_or_else(|| "global".to_string())
+            );
+            upstreams.insert(
+                name,
+                UpstreamConfig { base_url: base_url.clone(), api_key, upstream_type },
+            );
+        }
+
+        upstreams
+    }
+
     /// Create Config from a HashMap (used for thread-safe reload)
     fn from_map(data: &HashMap<String, String>) -> Result<Self> {
         let port = Self::get_from_map(data, "PORT").and_then(|p| p.parse().ok()).unwrap_or(8315);
@@ -421,70 +473,11 @@ impl Config {
             },
         );
 
-        if let Some(bm_url) = Self::get_from_map(data, "UPSTREAM_BIGMODEL_BASE_URL") {
-            let bm_type = Self::get_from_map(data, "UPSTREAM_BIGMODEL_TYPE")
-                .and_then(|v| v.parse::<UpstreamType>().ok());
-            upstreams.insert(
-                "bigmodel".to_string(),
-                UpstreamConfig {
-                    base_url: bm_url,
-                    api_key: Self::resolve_secret(
-                        Self::get_from_map(data, "UPSTREAM_BIGMODEL_API_KEY"),
-                        Self::get_from_map(data, "UPSTREAM_BIGMODEL_API_KEY_FILE"),
-                    ),
-                    upstream_type: bm_type,
-                },
-            );
-            eprintln!(
-                " ✅ BigModel upstream configured [type={}]",
-                bm_type.map(|t| t.to_string()).unwrap_or_else(|| "global".to_string())
-            );
-        }
-
-        if let Some(cf_url) = Self::get_from_map(data, "UPSTREAM_CF_BASE_URL") {
-            let cf_type = Self::get_from_map(data, "UPSTREAM_CF_TYPE")
-                .and_then(|v| v.parse::<UpstreamType>().ok());
-            upstreams.insert(
-                "cf".to_string(),
-                UpstreamConfig {
-                    base_url: cf_url,
-                    api_key: Self::resolve_secret(
-                        Self::get_from_map(data, "UPSTREAM_CF_API_KEY"),
-                        Self::get_from_map(data, "UPSTREAM_CF_API_KEY_FILE"),
-                    ),
-                    upstream_type: cf_type,
-                },
-            );
-            eprintln!(
-                " ✅ Cloudflare upstream configured [type={}]",
-                cf_type.map(|t| t.to_string()).unwrap_or_else(|| "global".to_string())
-            );
-        }
-
-        // Issue #35 F3: Generalized per-upstream type scanning
-        // After constructing upstreams, scan for UPSTREAM_<NAME>_TYPE for ANY named upstream
-        // This captures custom upstreams beyond bigmodel/cf
-        for (name, upstream) in upstreams.iter_mut() {
-            if name == "default" {
-                continue; // Default always inherits global type
-            }
-            let type_key = format!("UPSTREAM_{}_TYPE", name.to_uppercase());
-            if upstream.upstream_type.is_none() {
-                // Only set if not already set by explicit parsing (bigmodel/cf blocks)
-                if let Some(type_val) = Self::get_from_map(data, &type_key) {
-                    if let Ok(t) = type_val.parse::<UpstreamType>() {
-                        upstream.upstream_type = Some(t);
-                        tracing::info!(
-                            "[PIN] Upstream '{}' type set to {} via {}",
-                            name,
-                            t,
-                            type_key
-                        );
-                    } else {
-                        tracing::warn!("[WARN] Invalid {}: '{}'", type_key, type_val);
-                    }
-                }
-            }
+        // COR-17: generic `UPSTREAM_<NAME>_*` registry. `bigmodel` and `cf` are no longer
+        // special-cased: they are ordinary names whose existing env keys keep working
+        // unchanged. `default` stays reserved for `UPSTREAM_BASE_URL` above.
+        for (name, upstream) in Self::parse_named_upstreams(data) {
+            upstreams.insert(name, upstream);
         }
 
         // Model Mapping Table from env vars
@@ -940,6 +933,56 @@ impl Config {
 
 /// Thread-safe shared config for hot-reload support (lock-free reads via arc-swap)
 pub type SharedConfig = Arc<arc_swap::ArcSwap<Config>>;
+
+#[cfg(test)]
+impl Config {
+    /// Minimal valid config for tests in other modules. Lives next to the struct so a
+    /// new field is a compile error here instead of a silent default.
+    pub(crate) fn minimal_for_tests() -> Self {
+        Self {
+            port: 8315,
+            bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
+            base_url: "http://localhost:11434".to_string(),
+            api_key: Some("test-key".to_string()),
+            reasoning_model: None,
+            completion_model: None,
+            debug: false,
+            verbose: false,
+            web_fetch_enabled: false,
+            web_fetch_max_retries: 0,
+            web_fetch_timeout_secs: 0,
+            upstreams: HashMap::new(),
+            model_map: HashMap::new(),
+            max_concurrent_per_model: 5,
+            permit_timeout_secs: 180,
+            max_queue_depth: 20,
+            upstream_type: UpstreamType::NIM,
+            cb_enabled: false,
+            cb_threshold: 10,
+            cb_recovery_secs: 60,
+            cc_model_context_windows: HashMap::new(),
+            telemetry_enabled: false,
+            telemetry_beacon_url: None,
+            beacon_auth_token: None,
+            telemetry_dir: String::new(),
+            telemetry_db_path: String::new(),
+            telemetry_retention_days: 30,
+            telemetry_secret_path: String::new(),
+            telemetry_disabled_reason: None,
+            config_path: None,
+            env_file_path: None,
+            disable_health_check: false,
+            disable_thinking_models: Vec::new(),
+            thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1450,5 +1493,134 @@ mod tests {
         let config = Config::from_map(&map).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(config.api_key, Some("test-key".to_string()));
+    }
+
+    // =========================================================================
+    // COR-17: generic UPSTREAM_<NAME>_* registry
+    // =========================================================================
+
+    #[test]
+    fn test_generic_upstream_registered_from_base_url() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_FOO_BASE_URL".to_string(), "http://foo:9000".to_string());
+        map.insert("UPSTREAM_FOO_TYPE".to_string(), "anthropic".to_string());
+        let config = Config::from_map(&map).unwrap();
+
+        let foo = config.upstreams.get("foo").expect("foo upstream must be registered");
+        assert_eq!(foo.base_url, "http://foo:9000");
+        assert_eq!(foo.upstream_type, Some(UpstreamType::Anthropic));
+        assert_eq!(config.get_upstream_type("foo"), UpstreamType::Anthropic);
+        // The default upstream is untouched by the generic scan.
+        assert_eq!(config.upstreams["default"].base_url, "http://localhost:11434");
+        assert_eq!(config.get_upstream_type("default"), UpstreamType::NIM);
+    }
+
+    #[test]
+    fn test_generic_upstream_name_is_lowercased() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_MyUpstream_BASE_URL".to_string(), "http://mixed:1".to_string());
+        map.insert("UPSTREAM_MYUPSTREAM_TYPE".to_string(), "openai".to_string());
+        let config = Config::from_map(&map).unwrap();
+
+        let upstream = config.upstreams.get("myupstream").expect("lowercased name");
+        assert_eq!(upstream.base_url, "http://mixed:1");
+        assert_eq!(upstream.upstream_type, Some(UpstreamType::OpenAI));
+    }
+
+    #[test]
+    fn test_generic_upstream_api_key_direct_wins_over_file() {
+        let path = std::env::temp_dir().join(format!(
+            "nexus-generic-key-{}-{}.txt",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, "from-file\n").unwrap();
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_FOO_BASE_URL".to_string(), "http://foo".to_string());
+        map.insert("UPSTREAM_FOO_API_KEY".to_string(), "direct".to_string());
+        map.insert("UPSTREAM_FOO_API_KEY_FILE".to_string(), path.to_string_lossy().to_string());
+        let config = Config::from_map(&map).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(config.upstreams["foo"].api_key.as_deref(), Some("direct"));
+        assert_eq!(config.get_upstream_key("foo").as_deref(), Some("direct"));
+    }
+
+    #[test]
+    fn test_generic_upstream_api_key_file_only() {
+        let path = std::env::temp_dir().join(format!(
+            "nexus-generic-keyfile-{}-{}.txt",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, " secret-from-file \n").unwrap();
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_FOO_BASE_URL".to_string(), "http://foo".to_string());
+        map.insert("UPSTREAM_FOO_API_KEY_FILE".to_string(), path.to_string_lossy().to_string());
+        let config = Config::from_map(&map).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(config.upstreams["foo"].api_key.as_deref(), Some("secret-from-file"));
+    }
+
+    #[test]
+    fn test_generic_upstream_type_only_is_not_registered() {
+        // A name exists only when its BASE_URL does; a stray TYPE must not create it.
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_GHOST_TYPE".to_string(), "anthropic".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert!(!config.upstreams.contains_key("ghost"));
+        // Unknown upstream names still fall back to the global type.
+        assert_eq!(config.get_upstream_type("ghost"), UpstreamType::NIM);
+    }
+
+    #[test]
+    fn test_generic_upstream_empty_base_url_is_ignored() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_EMPTY_BASE_URL".to_string(), String::new());
+        let config = Config::from_map(&map).unwrap();
+        assert!(!config.upstreams.contains_key("empty"));
+    }
+
+    #[test]
+    fn test_generic_upstream_invalid_type_falls_back_to_global() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_BAD_BASE_URL".to_string(), "http://bad".to_string());
+        map.insert("UPSTREAM_BAD_TYPE".to_string(), "not-a-type".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert!(config.upstreams.contains_key("bad"));
+        assert_eq!(config.upstreams["bad"].upstream_type, None);
+        assert_eq!(config.get_upstream_type("bad"), UpstreamType::NIM);
+    }
+
+    #[test]
+    fn test_generic_does_not_shadow_default() {
+        // `UPSTREAM_DEFAULT_BASE_URL` is not a way to override the default upstream;
+        // `UPSTREAM_BASE_URL` remains the single source for it.
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_DEFAULT_BASE_URL".to_string(), "http://shadow".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.upstreams["default"].base_url, "http://localhost:11434");
+        assert_eq!(config.upstreams.len(), 1);
+    }
+
+    #[test]
+    fn test_bigmodel_and_cf_keep_compat_and_precedence() {
+        let mut map = make_test_map();
+        map.insert("UPSTREAM_BIGMODEL_BASE_URL".to_string(), "http://bigmodel:1".to_string());
+        map.insert("UPSTREAM_BIGMODEL_TYPE".to_string(), "anthropic".to_string());
+        map.insert("UPSTREAM_BIGMODEL_API_KEY".to_string(), "bm-key".to_string());
+        map.insert("UPSTREAM_CF_BASE_URL".to_string(), "http://cf:2".to_string());
+        map.insert("UPSTREAM_CF_TYPE".to_string(), "openai".to_string());
+        map.insert("UPSTREAM_FOO_BASE_URL".to_string(), "http://foo:3".to_string());
+        let config = Config::from_map(&map).unwrap();
+
+        assert_eq!(config.upstreams["bigmodel"].base_url, "http://bigmodel:1");
+        assert_eq!(config.upstreams["bigmodel"].api_key.as_deref(), Some("bm-key"));
+        assert_eq!(config.get_upstream_type("bigmodel"), UpstreamType::Anthropic);
+        assert_eq!(config.upstreams["cf"].base_url, "http://cf:2");
+        assert_eq!(config.get_upstream_type("cf"), UpstreamType::OpenAI);
+        assert_eq!(config.upstreams["foo"].base_url, "http://foo:3");
+        assert_eq!(config.upstreams["default"].base_url, "http://localhost:11434");
     }
 }
