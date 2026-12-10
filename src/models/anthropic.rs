@@ -76,9 +76,44 @@ impl Default for ToolResultContent {
 }
 
 /// Content block types
+///
+/// COR-25: `Unknown` keeps the whole raw block (not just a unit marker), so a
+/// `server_tool_use`, `web_fetch_tool_result` or any future block type survives the
+/// Anthropic->IR->Anthropic round-trip instead of being silently discarded. Serde is
+/// implemented by hand below: the known types use `KnownContentBlock`, everything else
+/// is kept verbatim.
+#[derive(Debug, Clone)]
+pub enum ContentBlock {
+    Text {
+        text: String,
+        cache_control: Option<Value>,
+    },
+    Image {
+        source: ImageSource,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: ToolResultContent,
+        is_error: Option<bool>,
+    },
+    Thinking {
+        thinking: String,
+        signature: Option<String>,
+    },
+    /// Catch-all for unknown/future content block types, kept verbatim.
+    Unknown(Value),
+}
+
+/// Wire shape of the KNOWN content block types. Used only to (de)serialize
+/// [`ContentBlock`]: unknown types never reach it, they become `Unknown(raw)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
-pub enum ContentBlock {
+enum KnownContentBlock {
     #[serde(rename = "text")]
     Text {
         text: String,
@@ -103,9 +138,91 @@ pub enum ContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
-    /// Catch-all for unknown/future content block types
-    #[serde(other)]
-    Unknown,
+}
+
+/// The wire `type` values `KnownContentBlock` can decode.
+const KNOWN_BLOCK_TYPES: &[&str] = &["text", "image", "tool_use", "tool_result", "thinking"];
+
+impl From<KnownContentBlock> for ContentBlock {
+    fn from(known: KnownContentBlock) -> Self {
+        match known {
+            KnownContentBlock::Text { text, cache_control } => {
+                ContentBlock::Text { text, cache_control }
+            }
+            KnownContentBlock::Image { source } => ContentBlock::Image { source },
+            KnownContentBlock::ToolUse { id, name, input } => {
+                ContentBlock::ToolUse { id, name, input }
+            }
+            KnownContentBlock::ToolResult { tool_use_id, content, is_error } => {
+                ContentBlock::ToolResult { tool_use_id, content, is_error }
+            }
+            KnownContentBlock::Thinking { thinking, signature } => {
+                ContentBlock::Thinking { thinking, signature }
+            }
+        }
+    }
+}
+
+impl TryFrom<&ContentBlock> for KnownContentBlock {
+    type Error = ();
+
+    fn try_from(block: &ContentBlock) -> Result<Self, Self::Error> {
+        Ok(match block {
+            ContentBlock::Text { text, cache_control } => {
+                KnownContentBlock::Text { text: text.clone(), cache_control: cache_control.clone() }
+            }
+            ContentBlock::Image { source } => KnownContentBlock::Image { source: source.clone() },
+            ContentBlock::ToolUse { id, name, input } => KnownContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+            },
+            ContentBlock::ToolResult { tool_use_id, content, is_error } => {
+                KnownContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: content.clone(),
+                    is_error: *is_error,
+                }
+            }
+            ContentBlock::Thinking { thinking, signature } => KnownContentBlock::Thinking {
+                thinking: thinking.clone(),
+                signature: signature.clone(),
+            },
+            ContentBlock::Unknown(_) => return Err(()),
+        })
+    }
+}
+
+impl Serialize for ContentBlock {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match KnownContentBlock::try_from(self) {
+            Ok(known) => known.serialize(serializer),
+            // Unknown keeps its original JSON object byte-for-byte.
+            Err(()) => match self {
+                ContentBlock::Unknown(raw) => raw.serialize(serializer),
+                _ => unreachable!("only Unknown fails the known conversion"),
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Value::deserialize(deserializer)?;
+        if !raw.is_object() {
+            return Err(serde::de::Error::custom("content block must be a JSON object"));
+        }
+        let kind = raw.get("type").and_then(Value::as_str);
+        if kind.is_some_and(|kind| KNOWN_BLOCK_TYPES.contains(&kind)) {
+            // A known type with a malformed body must fail loudly, not degrade into an
+            // "unknown" block that later gets forwarded verbatim.
+            let known: KnownContentBlock =
+                serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+            Ok(known.into())
+        } else {
+            Ok(ContentBlock::Unknown(raw))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

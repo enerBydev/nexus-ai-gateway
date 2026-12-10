@@ -6,6 +6,7 @@ mod config;
 mod config_cmd;
 mod error;
 mod health;
+mod ir;
 mod models;
 mod paths;
 mod proxy;
