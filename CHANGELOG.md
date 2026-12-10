@@ -20,6 +20,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.30.0] - 2026-12-10
+
+### Added
+- Drive the live proxy through the provider dialect and router headers
+- Exhaustive OpenAI Chat/Responses fidelity matrix and adapters (COR-07)
+- Rebuild request-scoped state from the hot-reloaded config
+- Native Anthropic Messages passthrough for Anthropic upstreams (COR-07)
+- Sketch UpstreamProvider trait and multi-target router
+
+### Changed
+- Fix wording in the convergence doc
+- Record the convergence decisions, wiring and remaining losses
+- Document the OpenAI adapter compatibility matrix and losses
+- Design notes for the native Anthropic passthrough
+
+### Fixed
+- Reconcile provider skeleton and passthrough tests with adapters and COR-16
+
+---
+
 ## [0.29.1] - 2026-12-10
 
 ### Fixed

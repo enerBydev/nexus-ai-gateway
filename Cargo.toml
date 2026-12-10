@@ -1,6 +1,6 @@
 [package]
 name = "nexus-ai-gateway"
-version = "0.29.1"
+version = "0.30.0"
 edition = "2021"
 rust-version = "1.96"
 authors = ["enerBydev <zakutnii.ivan@gmail.com>"]
