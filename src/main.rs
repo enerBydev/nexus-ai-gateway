@@ -1,10 +1,12 @@
 mod access_control;
 mod auth;
+mod body_limit;
 mod capabilities;
 mod circuit_breaker;
 mod cli;
 mod config;
 mod config_cmd;
+mod cors;
 mod diag;
 mod error;
 mod health;
@@ -23,21 +25,17 @@ mod transform;
 mod watcher;
 mod web_fetch;
 
-use axum::http::HeaderValue;
 use axum::response::Response;
 use axum::{routing::post, Extension, Router};
 use clap::Parser;
 use cli::{Cli, Command};
-use config::{Config, ConfigSource, SharedConfig};
+use config::{Config, ConfigSource, ReloadOverrides, SharedConfig};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
-use tower_http::{
-    cors::{Any, CorsLayer},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::proxy::retry::{chunk_timeout_secs, thinking_model_chunk_timeout_secs};
@@ -141,23 +139,36 @@ fn main() -> anyhow::Result<()> {
 /// into the shared `ArcSwap` only when it is valid; on failure, logs the error and keeps
 /// the previous complete snapshot. `source` distinguishes the caller in the log output
 /// (e.g. "SIGHUP" vs "auto").
+///
+/// COR-16: request-scoped components (auth tokens, CORS, body limit, semaphores) read
+/// this snapshot directly, so they follow automatically. The circuit-breaker registry is
+/// told about the new settings here; its old state is discarded on next access.
 fn apply_config_reload(
     shared_config: &SharedConfig,
     config_source: &ConfigSource,
-    cli_debug: bool,
-    cli_verbose: bool,
-    cli_port: Option<u16>,
-    cli_bind: Option<String>,
+    overrides: &ReloadOverrides,
+    circuit_breaker: &proxy::CircuitBreaker,
     source: &str,
 ) {
-    match config_source.apply_reload(shared_config, cli_debug, cli_verbose, cli_port, cli_bind) {
+    match config_source.apply_reload(shared_config, overrides) {
         Ok(old_maps) => {
-            let new_maps = shared_config.load().model_map.len();
+            let config = shared_config.load_full();
+            circuit_breaker.apply_config(&config);
             tracing::info!(
-                "✅ Config {} reloaded: {} model mappings (was {})",
+                "✅ Config {} reloaded: {} model mappings (was {}); runtime: client_auth={}, admin_auth={}, cors_origins={}, body_limit={}B, max_concurrent={}, cb={}",
                 source,
-                new_maps,
-                old_maps
+                config.model_map.len(),
+                old_maps,
+                if config.client_auth_token.is_some() { "on" } else { "off" },
+                if config.admin_auth_token.is_some() { "on" } else { "off" },
+                if config.cors_allowed_origins.is_empty() {
+                    "default(localhost:8315)".to_string()
+                } else {
+                    config.cors_allowed_origins.len().to_string()
+                },
+                config.max_request_body_bytes,
+                config.max_concurrent_per_model,
+                if config.cb_enabled { "enabled" } else { "disabled" },
             );
         }
         Err(e) => {
@@ -393,58 +404,54 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // Issue #69: Startup model health check is scheduled AFTER the listeners are
     // bound (see below) so it can never delay accepting requests.
 
-    // Save CLI flags for hot-reload
-    let cli_debug = config.debug;
-    let cli_verbose = config.verbose;
-    let cli_port = Some(config.port);
-    // Issue #78: preserve the startup-resolved bind across reloads (socket is bound once).
-    let cli_bind = Some(config.bind_addr.clone());
+    // Startup-resolved values a reload must preserve: the listeners are bound once.
+    let reload_overrides = ReloadOverrides {
+        debug: config.debug,
+        verbose: config.verbose,
+        port: Some(config.port),
+        bind: Some(config.bind_addr.clone()),
+        admin_port: Some(config.admin_port),
+        admin_bind: Some(config.admin_bind_addr.clone()),
+    };
 
     let config: SharedConfig = Arc::new(arc_swap::ArcSwap::from(Arc::new(config)));
 
-    let cors = match std::env::var("CORS_ALLOWED_ORIGINS") {
-        Ok(origins) if !origins.is_empty() => {
-            let list: Vec<HeaderValue> = origins
-                .split(',')
-                .map(|o| o.trim())
-                .filter(|o| !o.is_empty())
-                .map(|o| o.parse().expect("Invalid CORS origin"))
-                .collect();
-            tracing::info!("CORS: allowing {} origin(s)", list.len());
-            CorsLayer::new().allow_origin(list).allow_methods(Any).allow_headers(Any)
-        }
-        _ => {
-            // Default: localhost only for security
+    {
+        let cfg = config.load();
+        if cfg.cors_allowed_origins.is_empty() {
             tracing::info!(
                 "CORS: default — localhost:8315 only (set CORS_ALLOWED_ORIGINS to customize)"
             );
-            CorsLayer::new()
-                .allow_origin(
-                    "http://localhost:8315".parse::<HeaderValue>().expect("Valid localhost origin"),
-                )
-                .allow_methods(Any)
-                .allow_headers(Any)
+        } else {
+            tracing::info!(
+                "CORS: allowing {} origin(s) (hot-reloadable)",
+                cfg.cors_allowed_origins.len()
+            );
         }
-    };
-
-    let max_request_body_bytes = config.load().max_request_body_bytes;
-    let (admin_auth_token, client_auth_token) = {
-        let cfg = config.load();
-        (cfg.admin_auth_token.clone(), cfg.client_auth_token.clone())
-    };
-    // Client auth is scoped to the model routes: /health and unknown paths stay probeable.
-    let mut messages = Router::new()
-        .route(
-            "/v1/messages",
-            post(proxy::proxy_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes)),
-        )
-        .merge(count_tokens_router(max_request_body_bytes));
-    if let Some(token) = client_auth_token {
-        tracing::info!("Client authentication: enabled for /v1/messages");
-        messages =
-            messages.route_layer(axum::middleware::from_fn_with_state(token, auth::require_token));
+        if cfg.client_auth_token.is_some() {
+            tracing::info!("Client authentication: enabled for /v1/messages (hot-reloadable)");
+        } else {
+            tracing::info!("Client authentication: disabled for /v1/messages (hot-reloadable)");
+        }
+        if cfg.admin_auth_token.is_some() {
+            tracing::info!("Admin authentication: enabled (hot-reloadable)");
+        } else {
+            tracing::warn!("Admin authentication: disabled (ADMIN_AUTH_TOKEN not set)");
+        }
     }
+
+    // Client auth is scoped to the model routes: /health and unknown paths stay probeable.
+    // The middleware is always mounted and reads the token from the shared config, so
+    // enabling/rotating/removing it via reload takes effect without a restart (COR-16).
+    let client_auth = auth::AuthState { config: config.clone(), scope: auth::TokenScope::Client };
+    let main_messages = Router::new()
+        .route("/v1/messages", post(proxy::proxy_handler))
+        .layer(axum::middleware::from_fn_with_state(config.clone(), body_limit::enforce_body_limit))
+        // The dynamic middleware above is the only body limit on this route.
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let messages = main_messages
+        .merge(count_tokens_router(config.clone()))
+        .route_layer(axum::middleware::from_fn_with_state(client_auth, auth::require_token));
     let app = Router::new()
         .route("/health", axum::routing::get(health_handler))
         .merge(messages)
@@ -453,11 +460,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         .layer(Extension(model_cache))
         .layer(Extension(model_semaphores))
         .layer(Extension(calibration_factors))
-        .layer(Extension(circuit_breaker))
+        .layer(Extension(circuit_breaker.clone()))
         .layer(Extension(prometheus_handle.clone()))
         .layer(TraceLayer::new_for_http())
         .layer(Extension(telemetry_ctx.clone()))
-        .layer(cors);
+        .layer(axum::middleware::from_fn_with_state(config.clone(), cors::cors_middleware));
 
     // Issue #78 (Solution B): optional IP allowlist (defense-in-depth).
     // Read directly from env, mirroring the CORS pattern above. The opt-in is based on
@@ -489,19 +496,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     };
 
     // SEC-05: admin surface (metrics/analytics) lives on its own listener.
-    let mut admin_app = Router::new()
+    // Auth is always mounted and reads the token from the shared config, so a reload
+    // can enable, rotate or remove it (COR-16).
+    let admin_auth = auth::AuthState { config: config.clone(), scope: auth::TokenScope::Admin };
+    let admin_app = Router::new()
         .route("/metrics", axum::routing::get(metrics_handler))
         .route("/analytics", axum::routing::get(analytics_handler))
         .route("/health", axum::routing::get(health_handler))
         .layer(Extension(prometheus_handle.clone()))
-        .layer(Extension(telemetry_ctx.clone()));
-    if let Some(token) = admin_auth_token {
-        tracing::info!("Admin authentication: enabled");
-        admin_app =
-            admin_app.layer(axum::middleware::from_fn_with_state(token, auth::require_token));
-    } else {
-        tracing::warn!("Admin authentication: disabled (ADMIN_AUTH_TOKEN not set)");
-    }
+        .layer(Extension(telemetry_ctx.clone()))
+        .layer(axum::middleware::from_fn_with_state(admin_auth, auth::require_token));
     let admin_app = if allowlist_configured {
         admin_app.layer(axum::middleware::from_fn_with_state(
             allowlist,
@@ -586,9 +590,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     // COR-16: both reload paths share the same startup snapshot (env + file path).
     let reload_source_sighup = Arc::new(config_source);
     let reload_source_watcher = reload_source_sighup.clone();
-    // Issue #78: per-closure clones of the startup-resolved bind for reload() calls.
-    let cli_bind_sighup = cli_bind.clone();
-    let cli_bind_watcher = cli_bind.clone();
+    let reload_overrides_sighup = reload_overrides.clone();
+    let reload_overrides_watcher = reload_overrides.clone();
+    let reload_cb_sighup = circuit_breaker.clone();
+    let reload_cb_watcher = circuit_breaker.clone();
     tokio::spawn(async move {
         let mut sighup = signal(SignalKind::hangup()).expect("Failed to register SIGHUP handler");
         loop {
@@ -610,10 +615,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             apply_config_reload(
                 &reload_config,
                 &reload_source_sighup,
-                cli_debug,
-                cli_verbose,
-                cli_port,
-                cli_bind_sighup.clone(),
+                &reload_overrides_sighup,
+                &reload_cb_sighup,
                 "SIGHUP",
             );
             reload_flag_sighup.store(false, Ordering::SeqCst);
@@ -746,10 +749,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     apply_config_reload(
                         &watch_config,
                         &reload_source_watcher,
-                        cli_debug,
-                        cli_verbose,
-                        cli_port,
-                        cli_bind_watcher.clone(),
+                        &reload_overrides_watcher,
+                        &reload_cb_watcher,
                         "auto",
                     );
                     reload_flag_watcher.store(false, Ordering::SeqCst);
@@ -917,10 +918,11 @@ async fn shutdown_signal() {
 
 /// `/v1/messages/count_tokens` with the same body limit and Anthropic-shaped
 /// rejections as the main proxy route.
-fn count_tokens_router(max_request_body_bytes: usize) -> Router {
+fn count_tokens_router(config: SharedConfig) -> Router {
     Router::new()
         .route("/v1/messages/count_tokens", post(count_tokens_handler))
-        .layer(axum::extract::DefaultBodyLimit::max(max_request_body_bytes))
+        .layer(axum::middleware::from_fn_with_state(config, body_limit::enforce_body_limit))
+        .layer(axum::extract::DefaultBodyLimit::disable())
 }
 
 /// Phase 12.2: Token count estimation endpoint
@@ -1179,7 +1181,10 @@ mod count_tokens_tests {
     use tower::ServiceExt;
 
     async fn post_json(limit: usize, body: &str) -> (StatusCode, serde_json::Value) {
-        let response = count_tokens_router(limit)
+        let mut config = Config::minimal_for_tests();
+        config.max_request_body_bytes = limit;
+        let shared: SharedConfig = Arc::new(arc_swap::ArcSwap::from_pointee(config));
+        let response = count_tokens_router(shared)
             .oneshot(
                 Request::builder()
                     .method("POST")
