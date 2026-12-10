@@ -1,4 +1,5 @@
 mod access_control;
+mod adapters;
 mod auth;
 mod body_limit;
 mod capabilities;
@@ -13,6 +14,7 @@ mod health;
 mod ir;
 mod models;
 mod paths;
+mod provider;
 mod proxy;
 mod reasoning;
 mod scan;

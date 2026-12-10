@@ -20,7 +20,6 @@ use crate::proxy::retry::{resilient_send_raw, resolve_chunk_timeout, MAX_SSE_BUF
 use crate::proxy::token_scaling::scale_token_usage;
 use crate::reasoning::transducer::ReasoningTransducer;
 use crate::tokenizer;
-use crate::transform;
 use crate::web_fetch;
 
 /// COR-15: close the current thinking block's reasoning sub-stream. Any buffered tail
@@ -162,7 +161,7 @@ pub(crate) async fn handle_streaming(
         nim_model_name
     );
 
-    let (response, cb_generation) = resilient_send_raw(
+    let (response, cb_generation, fallback_count) = resilient_send_raw(
         &client,
         &config,
         &mut mutable_req,
@@ -192,7 +191,7 @@ pub(crate) async fn handle_streaming(
         context_limit,
         cc_context_window, // Issue #28: resolved dynamically
         _circuit_breaker,
-        cb_model,
+        cb_model.clone(),
         cb_generation,
         shutdown_token,
         config.clone(),
@@ -202,16 +201,15 @@ pub(crate) async fn handle_streaming(
     headers.insert("Content-Type", HeaderValue::from_static("text/event-stream"));
     headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
     headers.insert("Connection", HeaderValue::from_static("keep-alive"));
-    // Issue #75: Expose actual upstream model for operational visibility. CC still sees the
-    // original Claude alias in the response body (model identity preservation is unchanged).
-    if let Ok(val) = HeaderValue::from_str(&nim_model_name) {
-        headers.insert("x-nexus-upstream-model", val);
+    // Issue #75 / COR-07: the router's attempt headers report the target that really
+    // served the request (post-fallback), the skipped-model count and the effort sent.
+    // CC still sees the original Claude alias in the body (model identity preserved).
+    crate::provider::router::AttemptHeaders {
+        target: crate::provider::TargetKey::new(upstream_name, cb_model.clone()),
+        fallback_count: fallback_count as u32,
+        effort_effective: effective_effort.clone(),
     }
-    if let Some(effort) = effective_effort {
-        if let Ok(val) = HeaderValue::from_str(&effort) {
-            headers.insert("x-nexus-effort-effective", val);
-        }
-    }
+    .insert(&mut headers);
     // COR-24: effective context/output values and whether they are verified.
     capability_report.insert_headers(&mut headers);
     // Issue #76: per-upstream-model request metric.
@@ -248,7 +246,9 @@ async fn record_stream_breaker_outcome(
 /// COR-20: keep a per-model permit alive exactly as long as the wrapped stream.
 /// Extracted so the lifetime invariant is testable without a full request: the permit
 /// is released when the stream ends, errors, or is dropped by the client — never early.
-fn hold_permit_for_stream<S>(
+/// COR-07 reuses it for the native Anthropic relay so both stream paths share one
+/// permit-lifetime implementation.
+pub(crate) fn hold_permit_for_stream<S>(
     stream: S,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> impl Stream<Item = S::Item> + Send
@@ -339,6 +339,12 @@ pub(crate) fn create_sse_stream(
         let mut accumulated_cached_tokens: u32 = 0; // Issue #40: track upstream cache tokens
         let mut saved_stop_reason: Option<String> = None;
         let mut reasoning_poisoned = false;
+        // COR-07: a refusal is a turn outcome, not ordinary text: it must reach the
+        // terminal message_delta as `stop_reason=refusal`.
+        let mut saw_refusal = false;
+        // COR-07: choices beyond the first are discarded (Anthropic Messages has one
+        // content stream); record it once instead of silently ignoring them.
+        let mut recorded_extra_choices = false;
         // Issue #90-B (ARB L4): accumulate the emitted thinking so a `signature_delta`
         // (provenance token) can be emitted before the thinking block closes.
         let mut accumulated_thinking = String::new();
@@ -626,6 +632,16 @@ pub(crate) fn create_sse_stream(
                                         tracing::info!("🤖 NIM model: {} (CC alias: {})", chunk.model, original_model_owned);
                                     }
 
+                                    if chunk.choices.len() > 1 && !recorded_extra_choices {
+                                        recorded_extra_choices = true;
+                                        crate::adapters::record_losses(
+                                            crate::adapters::Dialect::ChatCompletions,
+                                            &[crate::adapters::AdapterLoss::ExtraChoices {
+                                                dropped: chunk.choices.len() - 1,
+                                            }],
+                                        );
+                                    }
+
                                     if let Some(usage) = &chunk.usage {
                                         // COR-26: upstream usage is authoritative when it
                                         // reports a real prompt count; it also feeds the
@@ -782,8 +798,59 @@ pub(crate) fn create_sse_stream(
                                             }
                                         }
 
-                                        if let Some(content) = &choice.delta.content {
-                                            if !content.is_empty() {
+                                        // COR-07: the delta `content` is a string OR an array of
+                                        // typed parts; parse both and keep the parts Anthropic
+                                        // can express. A refusal part flips the stop reason.
+                                        let delta_parts = choice
+                                            .delta
+                                            .content
+                                            .as_ref()
+                                            .map(crate::adapters::chat::ChatContent::from_value)
+                                            .unwrap_or_default();
+                                        if choice.delta.function_call.is_some() {
+                                            // Legacy single-call delta: no id to open a block
+                                            // with, so it cannot be attached to a tool_use.
+                                            crate::adapters::record_losses(
+                                                crate::adapters::Dialect::ChatCompletions,
+                                                &[crate::adapters::AdapterLoss::UnsupportedBlock {
+                                                    block_type: "delta.function_call".to_string(),
+                                                }],
+                                            );
+                                        }
+                                        if !delta_parts.annotations.is_empty() {
+                                            crate::adapters::record_losses(
+                                                crate::adapters::Dialect::ChatCompletions,
+                                                &[crate::adapters::AdapterLoss::Citations],
+                                            );
+                                        }
+                                        if delta_parts.audio.is_some() {
+                                            crate::adapters::record_losses(
+                                                crate::adapters::Dialect::ChatCompletions,
+                                                &[crate::adapters::AdapterLoss::AudioContent],
+                                            );
+                                        }
+                                        if delta_parts.unknown_parts > 0 {
+                                            crate::adapters::record_losses(
+                                                crate::adapters::Dialect::ChatCompletions,
+                                                &[crate::adapters::AdapterLoss::UnsupportedBlock {
+                                                    block_type: "chat_content_part".to_string(),
+                                                }],
+                                            );
+                                        }
+                                        let mut content_text = delta_parts.text;
+                                        if let Some(refusal) = choice
+                                            .delta
+                                            .refusal
+                                            .clone()
+                                            .or(delta_parts.refusal)
+                                        {
+                                            if !refusal.is_empty() {
+                                                saw_refusal = true;
+                                                content_text.push_str(&refusal);
+                                            }
+                                        }
+                                        if !content_text.is_empty() {
+                                                let content = &content_text;
                                                 let sanitized_content = if content.contains("<previous_reasoning") {
                                                     let pos = content.find("<previous_reasoning").unwrap_or(0);
                                                     let clean = &content[..pos];
@@ -853,7 +920,6 @@ pub(crate) fn create_sse_stream(
                                                     yield Ok(Bytes::from(sse_data));
                                                     content_emitted = true; // Issue #106
                                                 }
-                                            }
                                         }
 
                                         if let Some(tool_calls) = &choice.delta.tool_calls {
@@ -1020,7 +1086,11 @@ pub(crate) fn create_sse_stream(
                                                 content_index += 1;
                                             }
 
-                                            let stop_reason = transform::map_stop_reason(Some(finish_reason), tool_calls_emitted);
+                                            let stop_reason = crate::adapters::chat::stop_reason(
+                                                Some(finish_reason),
+                                                tool_calls_emitted,
+                                                saw_refusal,
+                                            );
                                             saved_stop_reason = stop_reason;
                                         }
                                     }
@@ -1536,5 +1606,43 @@ mod reasoning_transducer_stream_tests {
 
         assert_eq!(calibration.observation_count("test-model"), 0);
         assert!((calibration.get("test-model") - 1.0).abs() < f64::EPSILON);
+    }
+
+    // ── COR-07: Chat Completions SSE golden fixture ──
+
+    fn sse_chunks(text: &str) -> Vec<Bytes> {
+        text.split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| Bytes::from(format!("{block}\n\n")))
+            .collect()
+    }
+
+    fn parse_sse(text: &str) -> Vec<(String, serde_json::Value)> {
+        text.split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| {
+                let mut name = None;
+                let mut data = None;
+                for line in block.lines() {
+                    if let Some(value) = line.strip_prefix("event: ") {
+                        name = Some(value.trim().to_string());
+                    } else if let Some(value) = line.strip_prefix("data: ") {
+                        data = Some(serde_json::from_str(value).expect("valid JSON data"));
+                    }
+                }
+                (name.expect("event line"), data.expect("data line"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn chat_stream_fixture_matches_the_golden_anthropic_sse() {
+        let upstream = include_str!("../adapters/fixtures/chat_stream.openai.sse");
+        let out = run(sse_chunks(upstream)).await;
+
+        assert_eq!(
+            parse_sse(&out),
+            parse_sse(include_str!("../adapters/fixtures/chat_stream.anthropic.golden.sse"))
+        );
     }
 }

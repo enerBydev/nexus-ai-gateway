@@ -173,6 +173,21 @@ pub(crate) fn json_rejection_to_proxy_error(
     }
 }
 
+/// Map Axum's body-buffering rejection (the `Bytes` extractor the main proxy route
+/// uses so the native Anthropic passthrough keeps the original body) to the same
+/// Anthropic-shaped errors as [`json_rejection_to_proxy_error`].
+pub(crate) fn bytes_rejection_to_proxy_error(
+    rejection: axum::extract::rejection::BytesRejection,
+) -> ProxyError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ProxyError::RequestTooLarge(format!(
+            "{rejection} (raise MAX_REQUEST_BODY_BYTES if this context is legitimate)"
+        ))
+    } else {
+        ProxyError::Transform(format!("Invalid request body: {rejection}"))
+    }
+}
+
 /// Result type for proxy operations
 pub type ProxyResult<T> = Result<T, ProxyError>;
 

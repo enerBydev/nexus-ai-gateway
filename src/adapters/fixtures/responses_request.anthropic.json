@@ -1,0 +1,81 @@
+{
+  "model": "claude-sonnet-4-6",
+  "max_tokens": 1024,
+  "system": [
+    { "type": "text", "text": "You are a coding agent." },
+    { "type": "text", "text": "Be terse.", "cache_control": { "type": "ephemeral" } }
+  ],
+  "messages": [
+    { "role": "user", "content": "hello" },
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "look at this" },
+        {
+          "type": "image",
+          "source": { "type": "base64", "media_type": "image/png", "data": "aW1n" }
+        },
+        {
+          "type": "document",
+          "source": { "type": "text", "media_type": "text/plain", "data": "doc body" },
+          "title": "notes.txt"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "I should read the file",
+          "signature": "nexus:v1:abc"
+        },
+        { "type": "text", "text": "Reading." },
+        {
+          "type": "tool_use",
+          "id": "toolu_1",
+          "name": "Read",
+          "input": { "file_path": "/tmp/x" }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_1",
+          "content": [
+            { "type": "text", "text": "line 1" },
+            {
+              "type": "image",
+              "source": { "type": "base64", "media_type": "image/png", "data": "aW1n" }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "Read",
+      "description": "read a file",
+      "input_schema": {
+        "type": "object",
+        "properties": { "file_path": { "type": "string" } },
+        "required": ["file_path"]
+      }
+    },
+    { "name": "web_search", "type": "web_search_20250305" }
+  ],
+  "tool_choice": { "type": "tool", "name": "Read", "disable_parallel_tool_use": true },
+  "metadata": { "user_id": "u-1" },
+  "thinking": { "type": "enabled", "budget_tokens": 512 },
+  "output_config": {
+    "format": {
+      "type": "json_schema",
+      "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+    }
+  },
+  "stop_sequences": ["END"]
+}

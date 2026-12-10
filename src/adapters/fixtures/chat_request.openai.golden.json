@@ -1,0 +1,48 @@
+{
+  "model": "test-model",
+  "messages": [
+    { "role": "system", "content": "sys\n\ncached" },
+    {
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "hi" },
+        { "type": "image_url", "image_url": { "url": "data:image/png;base64,aW1n" } }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "<previous_reasoning>\nhmm\n</previous_reasoning>" },
+        { "type": "text", "text": "calling" }
+      ],
+      "tool_calls": [
+        {
+          "id": "functions_Bash_0",
+          "type": "function",
+          "function": { "name": "Bash", "arguments": "{\"cmd\":\"ls\"}" }
+        }
+      ]
+    },
+    { "role": "tool", "content": "out", "tool_call_id": "functions_Bash_0" },
+    { "role": "user", "content": "after" }
+  ],
+  "max_tokens": 512,
+  "stop": ["END"],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "Bash",
+        "description": "run",
+        "parameters": {
+          "type": "object",
+          "properties": { "cmd": { "type": "string" } }
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "chat_template_kwargs": { "enable_thinking": true, "clear_thinking": false },
+  "top_k": 5
+}

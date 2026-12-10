@@ -1,0 +1,72 @@
+{
+  "model": "upstream/model",
+  "store": false,
+  "max_output_tokens": 1024,
+  "metadata": { "user_id": "u-1" },
+  "instructions": "You are a coding agent.\n\nBe terse.",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [{ "type": "input_text", "text": "hello" }]
+    },
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        { "type": "input_text", "text": "look at this" },
+        { "type": "input_image", "image_url": "data:image/png;base64,aW1n" },
+        { "type": "input_text", "text": "notes.txt\n\ndoc body" }
+      ]
+    },
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "<previous_reasoning>\nI should read the file\n</previous_reasoning>"
+        },
+        { "type": "output_text", "text": "Reading." }
+      ]
+    },
+    {
+      "type": "function_call",
+      "call_id": "toolu_1",
+      "name": "Read",
+      "arguments": "{\"file_path\":\"/tmp/x\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "toolu_1",
+      "output": [
+        { "type": "input_text", "text": "line 1" },
+        { "type": "input_image", "image_url": "data:image/png;base64,aW1n" }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "Read",
+      "parameters": {
+        "type": "object",
+        "properties": { "file_path": { "type": "string" } },
+        "required": ["file_path"]
+      },
+      "strict": false,
+      "description": "read a file"
+    },
+    { "type": "web_search" }
+  ],
+  "tool_choice": { "type": "function", "name": "Read" },
+  "parallel_tool_calls": false,
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "structured_output",
+      "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+      "strict": true
+    }
+  }
+}

@@ -23,6 +23,10 @@ pub struct OpenAIRequest {
     pub tools: Option<Vec<ToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
+    /// COR-07: set to `false` when the client's `tool_choice` carries
+    /// `disable_parallel_tool_use`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
     /// NIM/vLLM chat template kwargs for model-specific features (e.g. GLM5 thinking)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<Value>,
@@ -74,20 +78,34 @@ pub enum MessageContent {
     Parts(Vec<ContentPart>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
+    /// COR-07: OpenAI Chat file part (documents). Produced only by the document
+    /// lowering prototype; not sent to text-only upstreams.
+    #[serde(rename = "file")]
+    File { file: FileData },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageUrl {
     pub url: String,
 }
 
+/// OpenAI Chat file part payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileData {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
@@ -325,6 +343,9 @@ pub struct OpenAIResponse {
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_fingerprint: Option<String>,
+    /// Service tier that served the request (OpenAI). Mapped to Anthropic usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,16 +359,27 @@ pub struct Choice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChoiceMessage {
     pub role: String,
+    /// `content` is a plain string or an array of typed parts in the wild (text,
+    /// refusal, audio…). Kept as raw JSON and parsed by `adapters::chat::ChatContent`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// Legacy single function call (pre-`tool_calls`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<FunctionCall>,
+    /// Message-level refusal (older shape; newer providers put it in content parts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     /// Phase 9: Reasoning/thinking content from NIM models
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     /// Universal: Some NIM models (e.g. Kimi K2.5) use "reasoning" instead of "reasoning_content"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
+    /// Audio output payload: no Anthropic Messages block exists for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +395,7 @@ pub struct Usage {
 
 /// Issue #40: Breakdown of prompt token categories.
 /// OpenAI-compatible APIs return this when prompt caching is active.
+/// Unknown members (e.g. `audio_tokens`) are ignored by serde.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptTokensDetails {
     /// Tokens served from prompt cache (not reprocessed).
@@ -394,10 +427,16 @@ pub struct StreamChoice {
 pub struct Delta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// String or array of typed parts; parsed by `adapters::chat::ChatContent`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<DeltaToolCall>>,
+    /// Legacy single function call (pre-`tool_calls`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function_call: Option<DeltaFunctionCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     /// Universal: fallback for models using "reasoning" field (e.g. Kimi K2.5)
