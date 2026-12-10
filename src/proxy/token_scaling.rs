@@ -141,8 +141,21 @@ pub fn resolve_model_max_tokens(model_id: &str) -> (u32, u32) {
 /// This ensures the proxy's overflow threshold aligns with CC's actual
 /// auto-compact trigger (effective_window - CC_AUTOCOMPACT_BUFFER_TOKENS).
 pub fn resolve_effective_cc_context_window(raw_cc_context_window: u32, model_id: &str) -> u32 {
-    let (max_tokens_default, _) = resolve_model_max_tokens(model_id);
-    let reserved = max_tokens_default.min(CC_SYSTEM_OVERHEAD_TOKENS);
+    resolve_effective_cc_context_window_with(raw_cc_context_window, model_id, None)
+}
+
+/// Like [`resolve_effective_cc_context_window`], but reserves the *upstream*
+/// model's cataloged max output when it is known (COR-24) instead of Claude's
+/// max-tokens figure. The 20K system-overhead cap still applies.
+pub fn resolve_effective_cc_context_window_with(
+    raw_cc_context_window: u32,
+    model_id: &str,
+    upstream_max_output_tokens: Option<u32>,
+) -> u32 {
+    let reserved = match upstream_max_output_tokens {
+        Some(max_output) => max_output.min(CC_SYSTEM_OVERHEAD_TOKENS),
+        None => resolve_model_max_tokens(model_id).0.min(CC_SYSTEM_OVERHEAD_TOKENS),
+    };
     raw_cc_context_window.saturating_sub(reserved)
 }
 
@@ -263,6 +276,27 @@ mod tests {
     fn test_effective_context_window_custom_window() {
         let effective = resolve_effective_cc_context_window(100_000, "claude-opus-4-6");
         assert_eq!(effective, 80_000);
+    }
+
+    #[test]
+    fn test_effective_context_window_uses_upstream_max_output() {
+        // COR-24: a NIM model with 8K max output reserves 8K, not Claude's 20K.
+        let effective =
+            resolve_effective_cc_context_window_with(200_000, "claude-opus-4-6", Some(8_192));
+        assert_eq!(effective, 191_808);
+    }
+
+    #[test]
+    fn test_effective_context_window_upstream_output_capped_at_overhead() {
+        // Huge upstream output is still capped by CC's 20K system overhead.
+        let effective =
+            resolve_effective_cc_context_window_with(200_000, "claude-opus-4-6", Some(65_536));
+        assert_eq!(effective, 180_000);
+        // No upstream data keeps the previous Claude-derived behavior.
+        assert_eq!(
+            resolve_effective_cc_context_window_with(200_000, "claude-opus-4-6", None),
+            resolve_effective_cc_context_window(200_000, "claude-opus-4-6")
+        );
     }
 
     #[test]

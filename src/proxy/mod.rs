@@ -217,7 +217,9 @@ pub(crate) fn context_precheck(
 /// 1. CC_MODEL_CONTEXT_WINDOWS per-model mapping (highest priority)
 /// 2. CLAUDE_CODE_AUTO_COMPACT_WINDOW (set by CC itself)
 /// 3. CC_CONTEXT_WINDOW (manual override)
-/// 4. 200_000 fallback (default for standard Claude models)
+/// 4. Capability registry for the routed upstream model (COR-24): an unverified
+///    catalog value may only tighten the 200K default, never widen it
+/// 5. 200_000 fallback (default for standard Claude models)
 pub(crate) fn resolve_raw_cc_context_window(model_id: &str, config: &Config) -> u32 {
     // 1. Per-model mapping (CC_MODEL_CONTEXT_WINDOWS env var)
     if let Some(&window) = config.cc_model_context_windows.get(model_id).filter(|&&w| w > 0) {
@@ -250,7 +252,28 @@ pub(crate) fn resolve_raw_cc_context_window(model_id: &str, config: &Config) -> 
         return window;
     }
 
-    // 4. Default: 200K (standard for Claude Sonnet/Opus/Haiku)
+    // 4. COR-24: registry value for the upstream model this Claude alias routes to.
+    // The cataloged number is the upstream's, not Claude's; while unverified it can
+    // only lower the safe default.
+    const SAFE_DEFAULT: u32 = 200_000;
+    if let Some(route) = config.model_map.get(model_id) {
+        let provider = config.get_upstream_type(&route.upstream_name);
+        let caps =
+            crate::capabilities::resolve_context(provider, &route.target_model, None, SAFE_DEFAULT);
+        if caps.context_source == crate::capabilities::ContextSource::Catalog {
+            let hint = caps.operational_context_window(SAFE_DEFAULT);
+            tracing::debug!(
+                "[CALIB] CC context window from capability registry: {} -> {}K (cataloged={}K, {})",
+                route.target_model,
+                hint / 1000,
+                caps.context_window / 1000,
+                caps.verification.as_str()
+            );
+            return hint;
+        }
+    }
+
+    // 5. Default: 200K (standard for Claude Sonnet/Opus/Haiku)
     tracing::debug!("[CALIB] CC context window: default 200K");
     200_000
 }
@@ -261,9 +284,23 @@ pub(crate) fn resolve_raw_cc_context_window(model_id: &str, config: &Config) -> 
 ///
 /// This ensures the proxy's overflow threshold aligns with CC's actual
 /// auto-compact trigger (effective_window - 13_000).
+///
+/// COR-24: when the routed upstream model has a cataloged max output, that value
+/// is reserved instead of Claude's max-tokens figure (never a Claude number for a
+/// NIM backend).
 pub(crate) fn resolve_cc_context_window(model_id: &str, config: &Config) -> u32 {
     let raw = resolve_raw_cc_context_window(model_id, config);
-    token_scaling::resolve_effective_cc_context_window(raw, model_id)
+    let upstream_max_output = config.model_map.get(model_id).and_then(|route| {
+        let provider = config.get_upstream_type(&route.upstream_name);
+        crate::capabilities::lookup(provider, &route.target_model)
+            .and_then(|caps| caps.max_output_tokens)
+    });
+    match upstream_max_output {
+        Some(max_output) => {
+            token_scaling::resolve_effective_cc_context_window_with(raw, model_id, Some(max_output))
+        }
+        None => token_scaling::resolve_effective_cc_context_window(raw, model_id),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Axum extractors + HeaderMap for Issue #35
@@ -383,11 +420,24 @@ pub async fn proxy_handler(
     let upstream_name = transform_result.upstream_name;
 
     // === Pre-check: Dynamic context limit clamping (Doc1) ===
-    let context_limit =
+    let resolved_context =
         get_context_limit(&model_cache, &client, &config, &openai_req.model, &upstream_name).await;
+    let context_limit = resolved_context.limit;
 
     // Issue #28: Resolve CC context window dynamically
     let cc_context_window = resolve_cc_context_window(&req.model, &config);
+
+    // COR-24: effective values + provenance for response headers and metrics. A
+    // catalog guess is reported as such; it is never presented as a measured limit.
+    let capability_report = crate::capabilities::CapabilityReport::resolve(
+        config.get_upstream_type(&upstream_name),
+        &upstream_name,
+        &openai_req.model,
+        context_limit,
+        cc_context_window,
+        resolved_context.source,
+    );
+    crate::telemetry::metrics::record_effective_capabilities(&capability_report);
 
     // v10.2: Use tiktoken (cl100k_base) for accurate pre-check instead of crude JSON.len()/4
     let estimated_input = tokenizer::estimate_from_openai_request(&openai_req);
@@ -449,6 +499,7 @@ pub async fn proxy_handler(
             &circuit_breaker,
             crate::SHUTDOWN_TOKEN.clone(), // NEW: pass cancellation token for graceful shutdown
             client_headers.clone(), // Issue #35 F5: forward client headers for Anthropic upstreams
+            capability_report.clone(), // COR-24: effective values for headers/metrics
         )
         .await
     } else {
@@ -463,6 +514,9 @@ pub async fn proxy_handler(
             context_limit,          // FIX 6: pass context_limit for token scaling
             cc_context_window,      // Issue #28: resolved dynamically
             client_headers.clone(), // Issue #35 F5: forward client headers for Anthropic upstreams
+            capability_report,      // COR-24: effective values for headers/metrics
+            calibration,            // COR-26: learn from authoritative upstream usage
+            estimated_input,        // COR-26: the precheck estimate it corrects
         )
         .await
     };
@@ -982,6 +1036,47 @@ mod context_window_tests {
         let config = make_minimal_config();
         // claude-3-sonnet: max_tokens=8192, reserved=min(8192,20000)=8192
         assert_eq!(resolve_cc_context_window("claude-3-sonnet", &config), 200_000 - 8_192);
+    }
+
+    // =========================================================================
+    // COR-24: capability registry integration
+    // =========================================================================
+
+    fn route_to(upstream: &str, target: &str) -> crate::config::ModelRoute {
+        crate::config::ModelRoute {
+            upstream_name: upstream.to_string(),
+            target_model: target.to_string(),
+            thinking_mechanism: None,
+        }
+    }
+
+    #[test]
+    fn test_unverified_catalog_does_not_widen_cc_window() {
+        let _guard = TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::new(vec!["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CC_CONTEXT_WINDOW"]);
+        let mut config = make_minimal_config();
+        config.model_map.insert(
+            "claude-opus-4-6".to_string(),
+            route_to("default", "nvidia/nemotron-3-ultra-550b-a55b"),
+        );
+        // The registry catalogs 1M for this NIM model, but unverified values may only
+        // tighten: CC keeps the 200K default instead of trusting a guess.
+        assert_eq!(resolve_raw_cc_context_window("claude-opus-4-6", &config), 200_000);
+        // Max output comes from the upstream catalog (65,536 -> capped at 20K overhead).
+        assert_eq!(resolve_cc_context_window("claude-opus-4-6", &config), 180_000);
+    }
+
+    #[test]
+    fn test_cc_model_context_windows_wins_over_catalog() {
+        let _guard = TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::new(vec!["CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CC_CONTEXT_WINDOW"]);
+        let mut config = make_minimal_config();
+        config.model_map.insert(
+            "claude-opus-4-6".to_string(),
+            route_to("default", "nvidia/nemotron-3-ultra-550b-a55b"),
+        );
+        config.cc_model_context_windows.insert("claude-opus-4-6".to_string(), 500_000);
+        assert_eq!(resolve_raw_cc_context_window("claude-opus-4-6", &config), 500_000);
     }
 }
 

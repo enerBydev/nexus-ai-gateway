@@ -78,6 +78,12 @@ impl ReasoningTransducer {
         out
     }
 
+    /// Close the stream and trim: the tail of `normalize_full`, and what the streaming
+    /// path emits when it closes an open thinking block (COR-15).
+    pub fn finish(&mut self) -> String {
+        self.flush().trim().to_string()
+    }
+
     fn process_char(&mut self, c: char, out: &mut String) {
         if self.state == State::Halted {
             return; // nothing is ever emitted again
@@ -150,7 +156,7 @@ impl ReasoningTransducer {
 pub fn normalize_full(raw: &str) -> String {
     let mut t = ReasoningTransducer::new();
     let mut s = t.push(raw);
-    s.push_str(&t.flush());
+    s.push_str(&t.finish());
     s.trim().to_string()
 }
 

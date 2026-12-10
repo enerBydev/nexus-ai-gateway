@@ -34,27 +34,19 @@ pub struct Cli {
     /// Default: 127.0.0.1 (loopback-only). Use 0.0.0.0 to expose on all interfaces (opt-in).
     #[arg(long, value_name = "ADDR")]
     pub bind: Option<String>,
-
-    /// Run as background daemon
-    #[arg(long)]
-    pub daemon: bool,
-
-    /// PID file path (used with daemon commands)
-    #[arg(long, value_name = "FILE")]
-    pub pid_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Stop running daemon
+    /// Stop the running gateway (PID file, or the systemd user service)
     Stop {
-        /// PID file path
+        /// PID file path (default: XDG runtime/state dir)
         #[arg(long, value_name = "FILE")]
         pid_file: Option<PathBuf>,
     },
-    /// Check daemon status
+    /// Check whether the gateway is running (PID file, or the systemd user service)
     Status {
-        /// PID file path
+        /// PID file path (default: XDG runtime/state dir)
         #[arg(long, value_name = "FILE")]
         pid_file: Option<PathBuf>,
     },

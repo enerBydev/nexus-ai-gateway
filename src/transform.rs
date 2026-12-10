@@ -442,151 +442,220 @@ pub fn anthropic_to_openai(
     })
 }
 
-/// Convert a single Anthropic message to one or more OpenAI messages.
+/// Convert a single Anthropic message to one or more OpenAI messages, through the
+/// canonical IR (COR-25). Order is preserved (content before a tool_result stays
+/// before it, and the tool message is emitted at its original position), unknown
+/// blocks and unsupported tool_result content are reported instead of dropped.
 /// COR-14: `dialect` decides whether Anthropic-only markers (`cache_control`) survive.
 fn convert_message(
     msg: anthropic::Message,
     dialect: DialectCapabilities,
     upstream: UpstreamType,
 ) -> ProxyResult<Vec<openai::Message>> {
-    let mut result = Vec::new();
+    let ir = crate::ir::IrMessage::from(&msg);
+    let (messages, losses) = lower_message_to_openai(&ir, dialect, upstream)?;
+    for loss in &losses {
+        tracing::debug!(target: "nexus::ir", "{}", loss.describe());
+    }
+    Ok(messages)
+}
 
-    match msg.content {
-        anthropic::MessageContent::Text(text) => {
-            result.push(openai::Message {
-                role: msg.role,
-                content: Some(openai::MessageContent::Text(text)),
+/// Flush the accumulated OpenAI message (content parts + tool calls), if any.
+fn flush_openai_message(
+    out: &mut Vec<openai::Message>,
+    role: &str,
+    parts: &mut Vec<openai::ContentPart>,
+    tool_calls: &mut Vec<openai::ToolCall>,
+    cache_control: &mut Option<Value>,
+) {
+    if parts.is_empty() && tool_calls.is_empty() {
+        return;
+    }
+    let taken = std::mem::take(parts);
+    let content = match taken.len() {
+        0 => None,
+        1 => match taken.into_iter().next() {
+            Some(openai::ContentPart::Text { text }) => Some(openai::MessageContent::Text(text)),
+            Some(other) => Some(openai::MessageContent::Parts(vec![other])),
+            None => None,
+        },
+        _ => Some(openai::MessageContent::Parts(taken)),
+    };
+    out.push(openai::Message {
+        role: role.to_string(),
+        content,
+        tool_calls: if tool_calls.is_empty() { None } else { Some(std::mem::take(tool_calls)) },
+        tool_call_id: None,
+        name: None,
+        cache_control: cache_control.take(),
+    });
+}
+
+/// Lower one IR message to OpenAI messages, reporting every unrepresentable piece.
+pub(crate) fn lower_message_to_openai(
+    msg: &crate::ir::IrMessage,
+    dialect: DialectCapabilities,
+    upstream: UpstreamType,
+) -> ProxyResult<(Vec<openai::Message>, Vec<crate::ir::IrLoss>)> {
+    use crate::ir::{IrContent, IrLoss, IrMessageContent};
+
+    let mut out = Vec::new();
+    let mut losses = Vec::new();
+
+    let blocks = match &msg.content {
+        IrMessageContent::Text(text) => {
+            out.push(openai::Message {
+                role: msg.role.as_wire().to_string(),
+                content: Some(openai::MessageContent::Text(text.clone())),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
                 cache_control: None,
             });
+            return Ok((out, losses));
         }
-        anthropic::MessageContent::Blocks(blocks) => {
-            let mut current_content_parts = Vec::new();
-            let mut tool_calls = Vec::new();
-            // A message-level marker is the closest representable location once blocks
-            // collapse into one OpenAI message; keep the last breakpoint seen.
-            let mut message_cache_control = None;
+        IrMessageContent::Blocks(blocks) => blocks,
+    };
 
-            for block in blocks {
-                match block {
-                    anthropic::ContentBlock::Text { text, cache_control } => {
-                        if let Some(cc) = resolve_cache_control(cache_control, dialect, upstream) {
-                            message_cache_control = Some(cc);
-                        }
-                        current_content_parts.push(openai::ContentPart::Text { text });
+    let mut parts: Vec<openai::ContentPart> = Vec::new();
+    let mut tool_calls: Vec<openai::ToolCall> = Vec::new();
+    let mut cache_control: Option<Value> = None;
+
+    for block in blocks {
+        match block {
+            IrContent::Text { text, cache_control: block_cc } => {
+                if let Some(cc) = resolve_cache_control(block_cc.clone(), dialect, upstream) {
+                    cache_control = Some(cc);
+                }
+                parts.push(openai::ContentPart::Text { text: text.clone() });
+            }
+            IrContent::Image { source } => {
+                parts.push(openai::ContentPart::ImageUrl {
+                    image_url: openai::ImageUrl {
+                        url: format!("data:{};base64,{}", source.media_type, source.data),
+                    },
+                });
+            }
+            IrContent::ToolUse { id, name, input } => {
+                tool_calls.push(openai::ToolCall {
+                    // Issue #90: idempotent defense-in-depth on the request path.
+                    id: crate::tool_id::sanitize_tool_id(id, 0),
+                    call_type: "function".to_string(),
+                    function: openai::FunctionCall {
+                        name: name.clone(),
+                        arguments: serde_json::to_string(input)
+                            .map_err(ProxyError::Serialization)?,
+                    },
+                });
+            }
+            IrContent::Thinking { thinking, signature } => {
+                // Phase 8 / Issue #90-B (ARB L5 reconciliation): prior reasoning is
+                // lowered to <previous_reasoning> text for OpenAI/NIM upstreams, which
+                // have no native thinking block. The signature is DROPPED (never
+                // rewritten) so the vercel/ai#9351 overwrite bug cannot occur.
+                if !thinking.is_empty() {
+                    let synthetic = signature
+                        .as_deref()
+                        .map(crate::reasoning::signature::is_nexus_provenance)
+                        .unwrap_or(true);
+                    if !synthetic {
+                        tracing::trace!(
+                            target: "nexus::reasoning",
+                            "real Anthropic thinking lowered to context for OpenAI-compatible upstream"
+                        );
                     }
-                    anthropic::ContentBlock::Image { source } => {
-                        let data_url = format!("data:{};base64,{}", source.media_type, source.data);
-                        current_content_parts.push(openai::ContentPart::ImageUrl {
-                            image_url: openai::ImageUrl { url: data_url },
-                        });
-                    }
-                    anthropic::ContentBlock::ToolUse { id, name, input } => {
-                        tool_calls.push(openai::ToolCall {
-                            // Issue #90: idempotent defense-in-depth on the request path.
-                            id: crate::tool_id::sanitize_tool_id(&id, 0),
-                            call_type: "function".to_string(),
-                            function: openai::FunctionCall {
-                                name,
-                                arguments: serde_json::to_string(&input)
-                                    .map_err(ProxyError::Serialization)?,
-                            },
-                        });
-                    }
-                    anthropic::ContentBlock::ToolResult { tool_use_id, content, .. } => {
-                        let mut tool_result_cache_control = None;
-                        let text_content = match content {
-                            anthropic::ToolResultContent::Text(s) => s,
-                            anthropic::ToolResultContent::Blocks(blocks) => blocks
-                                .into_iter()
-                                .filter_map(|b| match b {
-                                    anthropic::ContentBlock::Text { text, cache_control } => {
-                                        if let Some(cc) =
-                                            resolve_cache_control(cache_control, dialect, upstream)
-                                        {
-                                            tool_result_cache_control = Some(cc);
-                                        }
-                                        Some(text)
-                                    }
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                        };
-                        // Tool results become separate messages with role "tool"
-                        result.push(openai::Message {
-                            role: "tool".to_string(),
-                            content: Some(openai::MessageContent::Text(text_content)),
-                            tool_calls: None,
-                            tool_call_id: Some(crate::tool_id::sanitize_tool_id(&tool_use_id, 0)),
-                            name: None,
-                            cache_control: tool_result_cache_control,
-                        });
-                    }
-                    anthropic::ContentBlock::Thinking { thinking, signature } => {
-                        // Phase 8 / Issue #90-B (ARB L5 reconciliation ρ): prior reasoning is
-                        // lowered to <previous_reasoning> text for OpenAI/NIM upstreams, which
-                        // have no native thinking block. `is_nexus_provenance` distinguishes
-                        // NEXUS-synthesized blocks (nexus:v1:) or unsigned ones — always safe to
-                        // revert — from real Anthropic signatures. We DROP (never rewrite) the
-                        // signature here, so the vercel/ai#9351 overwrite bug cannot occur;
-                        // preserving a real signature verbatim is only meaningful for Anthropic
-                        // upstreams and is handled on that path, not this OpenAI conversion.
-                        if !thinking.is_empty() {
-                            let synthetic = signature
-                                .as_deref()
-                                .map(crate::reasoning::signature::is_nexus_provenance)
-                                .unwrap_or(true);
-                            if !synthetic {
-                                tracing::trace!(
-                                    target: "nexus::reasoning",
-                                    "real Anthropic thinking lowered to context for OpenAI-compatible upstream"
-                                );
-                            }
-                            current_content_parts.push(openai::ContentPart::Text {
-                                text: format!(
-                                    "<previous_reasoning>\n{}\n</previous_reasoning>",
-                                    thinking
-                                ),
-                            });
-                        }
-                    }
-                    anthropic::ContentBlock::Unknown => {
-                        // Skip unknown/future block types silently
-                    }
+                    parts.push(openai::ContentPart::Text {
+                        text: format!("<previous_reasoning>\n{}\n</previous_reasoning>", thinking),
+                    });
                 }
             }
-
-            // Add message with content and/or tool calls
-            if !current_content_parts.is_empty() || !tool_calls.is_empty() {
-                let content = if current_content_parts.is_empty() {
-                    None
-                } else if current_content_parts.len() == 1 {
-                    match &current_content_parts[0] {
-                        openai::ContentPart::Text { text } => {
-                            Some(openai::MessageContent::Text(text.clone()))
-                        }
-                        _ => Some(openai::MessageContent::Parts(current_content_parts)),
-                    }
-                } else {
-                    Some(openai::MessageContent::Parts(current_content_parts))
-                };
-
-                result.push(openai::Message {
-                    role: msg.role,
+            IrContent::ToolResult { tool_use_id, content, is_error } => {
+                // COR-25: flush first, so the tool message keeps its original position
+                // relative to the text of the same message.
+                flush_openai_message(
+                    &mut out,
+                    msg.role.as_wire(),
+                    &mut parts,
+                    &mut tool_calls,
+                    &mut cache_control,
+                );
+                let mut tool_result_cache_control = None;
+                let text_content = lower_tool_result_content(
                     content,
-                    tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
-                    tool_call_id: None,
+                    dialect,
+                    upstream,
+                    &mut tool_result_cache_control,
+                    &mut losses,
+                );
+                if is_error.is_some() {
+                    losses.push(IrLoss::ToolResultIsError);
+                }
+                out.push(openai::Message {
+                    role: "tool".to_string(),
+                    content: Some(openai::MessageContent::Text(text_content)),
+                    tool_calls: None,
+                    tool_call_id: Some(crate::tool_id::sanitize_tool_id(tool_use_id, 0)),
                     name: None,
-                    cache_control: message_cache_control,
+                    cache_control: tool_result_cache_control,
                 });
+            }
+            IrContent::Unknown(_) => {
+                losses.push(IrLoss::UnknownBlock { block_type: block.kind().to_string() });
             }
         }
     }
+    flush_openai_message(
+        &mut out,
+        msg.role.as_wire(),
+        &mut parts,
+        &mut tool_calls,
+        &mut cache_control,
+    );
 
-    Ok(result)
+    Ok((out, losses))
+}
+
+/// Flatten a tool_result's structured content to the text an OpenAI tool message can
+/// carry, reporting every block it cannot represent (images, unknowns, non-text).
+fn lower_tool_result_content(
+    content: &crate::ir::IrToolResultContent,
+    dialect: DialectCapabilities,
+    upstream: UpstreamType,
+    cache_control_out: &mut Option<Value>,
+    losses: &mut Vec<crate::ir::IrLoss>,
+) -> String {
+    use crate::ir::{IrContent, IrLoss};
+    match content {
+        crate::ir::IrToolResultContent::Text(text) => text.clone(),
+        crate::ir::IrToolResultContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                IrContent::Text { text, cache_control } => {
+                    if let Some(cc) =
+                        resolve_cache_control(cache_control.clone(), dialect, upstream)
+                    {
+                        *cache_control_out = Some(cc);
+                    }
+                    Some(text.clone())
+                }
+                IrContent::Image { .. } => {
+                    losses.push(IrLoss::ToolResultImage);
+                    None
+                }
+                IrContent::Unknown(_) => {
+                    losses.push(IrLoss::ToolResultUnknownBlock {
+                        block_type: block.kind().to_string(),
+                    });
+                    None
+                }
+                other => {
+                    losses.push(IrLoss::ToolResultBlock { block_type: other.kind().to_string() });
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 /// Clean JSON schema by removing unsupported formats

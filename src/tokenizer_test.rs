@@ -332,3 +332,58 @@ fn calibration_multi_model_independent() {
     assert!(a > 1.05, "Model A should have factor > 1.05, got {:.4}", a);
     assert!(b < 0.98, "Model B should have factor < 0.98, got {:.4}", b);
 }
+
+// ── COR-26: upstream usage is authoritative, the precheck stays an estimate ──
+
+fn upstream_usage(prompt: u32, completion: u32) -> crate::models::openai::Usage {
+    crate::models::openai::Usage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt + completion,
+        prompt_tokens_details: None,
+    }
+}
+
+#[test]
+fn authoritative_prompt_prefers_upstream_usage() {
+    let usage = upstream_usage(21_879, 900);
+    assert_eq!(authoritative_prompt_tokens(Some(&usage)), Some(21_879));
+}
+
+#[test]
+fn authoritative_prompt_falls_back_when_usage_is_absent() {
+    // Upstream omitted usage: the tiktoken estimate stays in force.
+    assert_eq!(authoritative_prompt_tokens(None), None);
+}
+
+#[test]
+fn authoritative_prompt_ignores_zero_usage() {
+    // A placeholder/degenerate zero block is not evidence of an empty request.
+    let zero = upstream_usage(0, 0);
+    assert_eq!(authoritative_prompt_tokens(Some(&zero)), None);
+}
+
+#[test]
+fn upstream_usage_trains_calibration() {
+    let cal = CalibrationFactors::new();
+    let usage = upstream_usage(1_200, 10);
+
+    let real = observe_upstream_usage(&cal, "model-a", 1_000, Some(&usage));
+
+    assert_eq!(real, Some(1_200));
+    assert_eq!(cal.observation_count("model-a"), 1);
+    assert!(cal.get("model-a") > 1.0, "factor learns from the real/estimate ratio");
+    // The calibrated estimate moves toward the upstream count.
+    assert!(cal.apply("model-a", 1_000) > 1_000);
+}
+
+#[test]
+fn zero_usage_never_touches_calibration() {
+    let cal = CalibrationFactors::new();
+    let zero = upstream_usage(0, 0);
+
+    assert_eq!(observe_upstream_usage(&cal, "model-a", 1_000, Some(&zero)), None);
+
+    assert_eq!(cal.observation_count("model-a"), 0);
+    assert!((cal.get("model-a") - 1.0).abs() < f64::EPSILON);
+}

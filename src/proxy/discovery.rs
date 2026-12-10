@@ -5,10 +5,19 @@ use std::sync::OnceLock;
 use reqwest::Client;
 use tokio::sync::RwLock as AsyncRwLock;
 
+use crate::capabilities::ContextSource;
 use crate::config::Config;
 
 pub(crate) struct ProbeRegexes {
     pub(crate) max_total_tokens: regex::Regex,
+}
+
+/// Context limit for one request plus where it came from (COR-24). The source is
+/// exposed in headers/metrics so a catalog guess is never mistaken for a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedContextLimit {
+    pub limit: u32,
+    pub source: ContextSource,
 }
 
 #[cfg(test)]
@@ -200,18 +209,23 @@ pub(crate) async fn probe_model_limit(
     Some(limit)
 }
 
-/// Get context limit for a model, probing NIM if not cached.
+/// Get context limit for a model, probing the upstream if not cached.
+///
+/// COR-24: the capability registry is consulted after an explicit
+/// `MODEL_LIMIT_OVERRIDES` pin and a fresh probe cache, and before the NIM
+/// probe skip / fallback. The returned source is reported in headers/metrics so
+/// a catalog guess is never presented as a measured value.
 pub async fn get_context_limit(
     cache: &ModelCache,
     client: &Client,
     config: &Config,
     model: &str,
     upstream_name: &str,
-) -> u32 {
+) -> ResolvedContextLimit {
     // FASE 3.6: Check MODEL_LIMIT_OVERRIDES first
     if let Some(override_limit) = get_model_limit_override(model) {
         tracing::info!("[SCAN] Model limit override for {}: {}", model, override_limit);
-        return override_limit;
+        return ResolvedContextLimit { limit: override_limit, source: ContextSource::Override };
     }
 
     // 1. Check cache
@@ -219,9 +233,35 @@ pub async fn get_context_limit(
         let cache_read = cache.read().await;
         if let Some(caps) = cache_read.get(model) {
             if caps.probed_at.elapsed().as_secs() < cache_ttl_secs() {
-                return caps.max_total_tokens;
+                return ResolvedContextLimit {
+                    limit: caps.max_total_tokens,
+                    source: ContextSource::Probed,
+                };
             }
         }
+    }
+
+    // COR-24: capability registry by provider+model. An unverified catalog value
+    // may only tighten the safe default, never widen it.
+    let provider = config.get_upstream_type(upstream_name);
+    let fallback = default_context_limit();
+    let catalog = crate::capabilities::resolve_context(provider, model, None, fallback);
+    if catalog.context_source == ContextSource::Catalog {
+        let limit = catalog.operational_context_window(fallback);
+        tracing::info!(
+            "[SCAN] Capability registry for '{}' [{}]: context={} (cataloged={}, {}){}",
+            model,
+            provider,
+            limit,
+            catalog.context_window,
+            catalog.verification.as_str(),
+            if limit < catalog.context_window {
+                " — clamped to the safe default until verified"
+            } else {
+                ""
+            }
+        );
+        return ResolvedContextLimit { limit, source: ContextSource::Catalog };
     }
 
     // Issue #104: NVIDIA NIM silently clamps an oversized max_tokens (HTTP 200, no
@@ -229,14 +269,13 @@ pub async fn get_context_limit(
     // burns a round-trip + PROBE_TIMEOUT and re-warns on every request (there is no negative
     // cache). Skip it for NIM and use the fallback; pin real limits via MODEL_LIMIT_OVERRIDES.
     // Non-NIM upstreams still probe.
-    if config.get_upstream_type(upstream_name) == crate::config::UpstreamType::NIM {
-        let fallback = default_context_limit();
+    if provider == crate::config::UpstreamType::NIM {
         tracing::debug!(
             "[SCAN] NIM probe skipped for '{}' (silent clamp, Issue #104) — using fallback {}. Pin via MODEL_LIMIT_OVERRIDES.",
             model,
             fallback
         );
-        return fallback;
+        return ResolvedContextLimit { limit: fallback, source: ContextSource::Fallback };
     }
 
     // 2. Get upstream base URL (without /v1/chat/completions)
@@ -247,7 +286,7 @@ pub async fn get_context_limit(
         None => (config.base_url.clone(), config.api_key.as_deref()),
     };
 
-    // 3. Probe NIM
+    // 3. Probe upstream
     if let Some(limit) = probe_model_limit(client, &base_url, api_key, model).await {
         let mut cache_write = cache.write().await;
         let cached = insert_cached_model(
@@ -262,26 +301,26 @@ pub async fn get_context_limit(
                 model
             );
         }
-        return limit;
+        return ResolvedContextLimit { limit, source: ContextSource::Probed };
     }
 
-    let fallback = default_context_limit();
     tracing::warn!(
         "[WARN] Could not probe model '{}', using fallback {} (tune via PROBE_FALLBACK_CONTEXT_LIMIT)",
         model,
         fallback
     );
-    fallback
+    ResolvedContextLimit { limit: fallback, source: ContextSource::Fallback }
 }
 
 #[cfg(test)]
 mod fallback_tests {
     use super::default_context_limit;
 
-    /// Save/restore the single (uniquely-named) env var this module touches so the
-    /// test is order-independent. Only this test reads/writes this key, so there is
-    /// no cross-test race on the process-wide environment.
+    /// Save/restore the env var this module touches. Takes the crate-level env
+    /// mutex shared with the other env-mutating tests so the process-wide
+    /// environment never changes under another test.
     fn with_env<T>(value: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _guard = crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let key = "PROBE_FALLBACK_CONTEXT_LIMIT";
         let prev = std::env::var(key).ok();
         match value {
@@ -343,5 +382,59 @@ mod limit_override_tests {
         assert_eq!(parse_limit_override("m:abc", "m"), None);
         assert_eq!(parse_limit_override("m:1023", "m"), None, "below MIN_PLAUSIBLE_LIMIT");
         assert_eq!(parse_limit_override("m:1024", "m"), Some(1024), "exactly MIN is allowed");
+    }
+}
+
+#[cfg(test)]
+mod registry_integration_tests {
+    use super::*;
+    use crate::config::UpstreamConfig;
+    use crate::proxy::EnvGuard;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    fn nim_config() -> Config {
+        let mut config = Config::minimal_for_tests();
+        config.upstreams.insert(
+            "default".into(),
+            UpstreamConfig {
+                base_url: "http://127.0.0.1:9".into(),
+                api_key: Some("test-key".into()),
+                upstream_type: None,
+            },
+        );
+        config
+    }
+
+    /// COR-24 precedence at the integration point:
+    /// MODEL_LIMIT_OVERRIDES > capability registry > NIM probe-skip fallback.
+    #[test]
+    fn override_beats_catalog_and_catalog_beats_nim_probe_skip() {
+        let _guard = crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::new(vec!["MODEL_LIMIT_OVERRIDES", "PROBE_FALLBACK_CONTEXT_LIMIT"]);
+        std::env::set_var("PROBE_FALLBACK_CONTEXT_LIMIT", "200000");
+
+        let config = nim_config();
+        let cache: ModelCache = Arc::new(RwLock::new(std::collections::HashMap::new()));
+        let client = reqwest::Client::new();
+        let model = "nvidia/nemotron-3-ultra-550b-a55b";
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+        // Unverified catalog entry: reported, but clamped to the safe default.
+        let catalog = rt.block_on(get_context_limit(&cache, &client, &config, model, "default"));
+        assert_eq!(catalog.source, ContextSource::Catalog);
+        assert_eq!(catalog.limit, 200_000, "unverified catalog must not widen the default");
+
+        // An operator pin wins over the catalog.
+        std::env::set_var("MODEL_LIMIT_OVERRIDES", format!("{model}:333333"));
+        let pinned = rt.block_on(get_context_limit(&cache, &client, &config, model, "default"));
+        assert_eq!(pinned.limit, 333_333);
+        assert_eq!(pinned.source, ContextSource::Override);
+
+        // A model absent from the registry keeps the NIM probe-skip fallback.
+        let fallback =
+            rt.block_on(get_context_limit(&cache, &client, &config, "vendor/unknown", "default"));
+        assert_eq!(fallback.source, ContextSource::Fallback);
+        assert_eq!(fallback.limit, 200_000);
     }
 }

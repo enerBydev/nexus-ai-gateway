@@ -1,11 +1,14 @@
 mod access_control;
 mod auth;
+mod capabilities;
 mod circuit_breaker;
 mod cli;
 mod config;
 mod config_cmd;
+mod diag;
 mod error;
 mod health;
+mod ir;
 mod models;
 mod paths;
 mod proxy;
@@ -25,8 +28,7 @@ use axum::response::Response;
 use axum::{routing::post, Extension, Router};
 use clap::Parser;
 use cli::{Cli, Command};
-use config::{Config, SharedConfig};
-// use daemonize::Daemonize;
+use config::{Config, ConfigSource, SharedConfig};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +103,7 @@ fn main() -> anyhow::Result<()> {
         match command {
             Command::Stop { pid_file } => {
                 let pid_file = pid_file.unwrap_or_else(paths::pid_file);
-                stop_daemon(&pid_file)?;
+                stop_gateway(&pid_file)?;
                 return Ok(());
             }
             Command::Status { pid_file } => {
@@ -114,45 +116,20 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             Command::Setup { quick } => {
-                setup::run_setup(quick, cli.config)?;
+                let result = setup::run_setup(quick, cli.config);
+                // COR-27: no tracing subscriber in subcommands — flush to stderr.
+                crate::diag::flush();
+                result?;
                 return Ok(());
             }
             Command::Config { action } => {
-                config_cmd::handle_config(action, cli.config)?;
+                let result = config_cmd::handle_config(action, cli.config);
+                // COR-27: no tracing subscriber in subcommands — flush to stderr.
+                crate::diag::flush();
+                result?;
                 return Ok(());
             }
         }
-    }
-
-    // if cli.daemon {
-    //     use std::fs::OpenOptions;
-    //
-    //     let stdout =
-    //         OpenOptions::new().create(true).append(true).open("/tmp/nexus-ai-gateway.log")?;
-    //
-    //     let stderr =
-    //         OpenOptions::new().create(true).append(true).open("/tmp/nexus-ai-gateway.log")?;
-    //
-    //     let daemonize = Daemonize::new()
-    //         .pid_file(&cli.pid_file)
-    //         .working_directory(std::env::current_dir()?)
-    //         .stdout(stdout)
-    //         .stderr(stderr)
-    //         .umask(0o027);
-    //
-    //     match daemonize.start() {
-    //         Ok(_) => {}
-    //         Err(e) => {
-    //             eprintln!("[FAIL] Failed to daemonize: {}", e);
-    //             std::process::exit(1);
-    //         }
-    //     }
-    // }
-
-    // Temporarily disabled daemon mode
-    if cli.daemon {
-        eprintln!("[WARN] Daemon mode temporarily disabled (daemonize crate unmaintained - RUSTSEC-2025-0069). Use systemd service instead.");
-        std::process::exit(1);
     }
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -160,22 +137,21 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Issue #77 I3: Shared config reload core — used by both the SIGHUP handler and the file
-/// watcher. Loads the current config path, calls `Config::reload`, and on success swaps the
-/// new config into the shared `ArcSwap` and logs the model-map delta; on failure, logs the
-/// error. `source` distinguishes the caller in the log output (e.g. "SIGHUP" vs "auto").
+/// watcher. Rebuilds the config from the startup snapshot ([`ConfigSource`]) and swaps it
+/// into the shared `ArcSwap` only when it is valid; on failure, logs the error and keeps
+/// the previous complete snapshot. `source` distinguishes the caller in the log output
+/// (e.g. "SIGHUP" vs "auto").
 fn apply_config_reload(
     shared_config: &SharedConfig,
+    config_source: &ConfigSource,
     cli_debug: bool,
     cli_verbose: bool,
     cli_port: Option<u16>,
     cli_bind: Option<String>,
     source: &str,
 ) {
-    let reload_path = shared_config.load().config_path.clone();
-    match Config::reload(cli_debug, cli_verbose, cli_port, cli_bind, reload_path) {
-        Ok(new_config) => {
-            let old_maps = shared_config.load().model_map.len();
-            shared_config.store(Arc::new(new_config));
+    match config_source.apply_reload(shared_config, cli_debug, cli_verbose, cli_port, cli_bind) {
+        Ok(old_maps) => {
             let new_maps = shared_config.load().model_map.len();
             tracing::info!(
                 "✅ Config {} reloaded: {} model mappings (was {})",
@@ -185,13 +161,17 @@ fn apply_config_reload(
             );
         }
         Err(e) => {
-            tracing::error!("❌ Config {} reload failed: {}", source, e);
+            tracing::error!("❌ Config {} reload failed (keeping previous config): {}", source, e);
         }
     }
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let mut config = Config::from_env_with_path(cli.config)?;
+    // Capture the environment snapshot once: every reload reuses it, so the
+    // precedence (process env > .env) is the same forever and keys deleted from
+    // the file cannot survive in the already-mutated process environment.
+    let config_source = ConfigSource::capture(cli.config.clone());
+    let mut config = config_source.load()?;
 
     if cli.debug {
         config.debug = true;
@@ -222,6 +202,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    // COR-27: configuration warnings were buffered before the subscriber
+    // existed; emit them now (later ones go straight to tracing).
+    crate::diag::flush();
 
     // Issue #70: Log config source attribution (tracing must be initialized first)
     config.log_config_sources();
@@ -406,15 +390,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         config.cb_recovery_secs,
     );
 
-    // Issue #69: Startup model health check — probe each configured upstream model.
-    // Runs AFTER config + client are built, BEFORE server starts listening.
-    // Warns on failure but never blocks startup (operator may have partial fleet).
-    if config.disable_health_check {
-        tracing::info!("[HEALTH] Startup health check disabled (DISABLE_HEALTH_CHECK=true)");
-    } else {
-        let health_results = health::check_model_health(&config, &client).await;
-        health::log_health_summary(&health_results);
-    }
+    // Issue #69: Startup model health check is scheduled AFTER the listeners are
+    // bound (see below) so it can never delay accepting requests.
 
     // Save CLI flags for hot-reload
     let cli_debug = config.debug;
@@ -472,7 +449,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         .route("/health", axum::routing::get(health_handler))
         .merge(messages)
         .layer(Extension(config.clone()))
-        .layer(Extension(client))
+        .layer(Extension(client.clone()))
         .layer(Extension(model_cache))
         .layer(Extension(model_semaphores))
         .layer(Extension(calibration_factors))
@@ -576,6 +553,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     tracing::info!("Listening on {}", addr);
     tracing::info!("Admin listener on {} (/metrics, /analytics)", admin_addr);
     tracing::info!("Proxy ready to accept requests");
+
+    // COR-18: probe upstreams in the background, in parallel, AFTER the listeners are
+    // bound. Health is informational only: a slow or dead upstream must never delay
+    // startup, and each probe uses its own upstream's dialect.
+    if config.load().disable_health_check {
+        tracing::info!("[HEALTH] Startup health check disabled (DISABLE_HEALTH_CHECK=true)");
+    } else {
+        let health_config = config.load_full();
+        let health_client = client.clone();
+        tokio::spawn(async move {
+            let results = health::check_model_health(&health_config, &health_client).await;
+            health::log_health_summary(&results);
+        });
+    }
+
     {
         let cfg = config.load();
         tracing::info!(
@@ -591,6 +583,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let reload_in_progress = Arc::new(AtomicBool::new(false));
     let reload_flag_sighup = reload_in_progress.clone();
     let reload_flag_watcher = reload_in_progress.clone();
+    // COR-16: both reload paths share the same startup snapshot (env + file path).
+    let reload_source_sighup = Arc::new(config_source);
+    let reload_source_watcher = reload_source_sighup.clone();
     // Issue #78: per-closure clones of the startup-resolved bind for reload() calls.
     let cli_bind_sighup = cli_bind.clone();
     let cli_bind_watcher = cli_bind.clone();
@@ -614,6 +609,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
             apply_config_reload(
                 &reload_config,
+                &reload_source_sighup,
                 cli_debug,
                 cli_verbose,
                 cli_port,
@@ -635,8 +631,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         use notify::event::ModifyKind;
         use notify::{Event, EventKind, RecursiveMode, Watcher};
 
-        // Derive watch_path from stored config (partial fix for #45)
-        let env_path = watch_config.load().config_path.clone().unwrap_or_else(|| {
+        // Derive watch_path from the same source that was actually loaded at
+        // startup (COR-16): watching a different file than the one feeding the
+        // config is how stale values used to survive. Custom --config still wins;
+        // when no file was loaded, keep the historical default location.
+        let env_path = {
+            let startup = watch_config.load();
+            startup.env_file_path.clone().or_else(|| startup.config_path.clone())
+        }
+        .unwrap_or_else(|| {
             std::env::var("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".nexus-ai-gateway.env"))
                 .unwrap_or_else(|_| std::path::PathBuf::from(".env"))
@@ -742,6 +745,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     tracing::info!("🔄 .env changed — auto-reloading config...");
                     apply_config_reload(
                         &watch_config,
+                        &reload_source_watcher,
                         cli_debug,
                         cli_verbose,
                         cli_port,
@@ -982,100 +986,150 @@ fn handle_scan(env: bool, launcher: bool, check: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn stop_daemon(pid_file: &std::path::Path) -> anyhow::Result<()> {
-    if !pid_file.exists() {
-        eprintln!("[FAIL] PID file not found: {}", pid_file.display());
-        eprintln!(" Daemon is not running or PID file was removed");
-        std::process::exit(1);
-    }
+/// systemd user unit used for deployments (`scripts/nexus-ai-gateway.service`).
+const SYSTEMD_UNIT: &str = "nexus-ai-gateway";
 
-    let pid_str = std::fs::read_to_string(pid_file)?;
-    let pid: i32 =
-        pid_str.trim().parse().map_err(|_| anyhow::anyhow!("Invalid PID in file: {}", pid_str))?;
-
-    #[cfg(unix)]
-    {
-        use std::process::Command;
-        let output = Command::new("kill").arg(pid.to_string()).output()?;
-
-        if !output.status.success() {
-            eprintln!("[FAIL] Failed to stop daemon (PID: {})", pid);
-            eprintln!(" Process may have already exited");
-            std::fs::remove_file(pid_file)?;
-            std::process::exit(1);
-        }
-
-        // S10: Wait for the daemon to exit gracefully (up to 30s)
-        // This allows the daemon to drain active connections before we clean up
-        eprintln!("⏳ Waiting for daemon (PID: {}) to drain...", pid);
-        let start = std::time::Instant::now();
-        let max_wait = std::time::Duration::from_secs(30);
-        loop {
-            let still_running = std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !still_running {
-                eprintln!(
-                    "[OK] Daemon stopped gracefully (PID: {}, elapsed: {:.1}s)",
-                    pid,
-                    start.elapsed().as_secs_f64()
-                );
-                break;
-            }
-            if start.elapsed() > max_wait {
-                eprintln!("[WARN] Daemon did not exit after 30s — sending SIGKILL...");
-                let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        std::fs::remove_file(pid_file)?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        eprintln!("[FAIL] Daemon stop is only supported on Unix systems");
-        std::process::exit(1);
-    }
-
-    Ok(())
+/// Whether the systemd user unit is active. `None` when systemctl cannot run
+/// (not installed, no user manager) so callers never mistake "unknown" for "inactive".
+fn systemd_unit_active() -> Option<bool> {
+    let status = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", SYSTEMD_UNIT])
+        .status()
+        .ok()?;
+    Some(status.success())
 }
 
-fn check_status(pid_file: &std::path::Path) -> anyhow::Result<()> {
-    if !pid_file.exists() {
-        eprintln!("[FAIL] Daemon is not running");
-        eprintln!(" PID file not found: {}", pid_file.display());
-        std::process::exit(1);
+/// Ask systemd to stop the unit. `None` when systemctl cannot run.
+fn systemd_stop_unit() -> Option<bool> {
+    std::process::Command::new("systemctl")
+        .args(["--user", "stop", SYSTEMD_UNIT])
+        .status()
+        .ok()
+        .map(|status| status.success())
+}
+
+/// Read and sanity-check a PID file. PID 0/1 are rejected: they are init (or
+/// the whole process group) and must never be signalled.
+#[cfg(unix)]
+fn read_pid_file(pid_file: &std::path::Path) -> anyhow::Result<i32> {
+    let raw = std::fs::read_to_string(pid_file)?;
+    let pid: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid PID in {}: {:?}", pid_file.display(), raw.trim()))?;
+    if pid <= 1 {
+        anyhow::bail!("Refusing PID {} from {} (not a gateway process)", pid, pid_file.display());
+    }
+    Ok(pid)
+}
+
+/// Whether a process with this PID exists (`kill -0`, unprivileged).
+#[cfg(unix)]
+fn pid_is_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// Stop the gateway: the PID file first (graceful drain, then SIGKILL after
+/// 30s), otherwise the systemd user unit. Never pretends something was stopped.
+#[cfg(unix)]
+fn stop_gateway(pid_file: &std::path::Path) -> anyhow::Result<()> {
+    if pid_file.exists() {
+        let pid = read_pid_file(pid_file)?;
+        if pid_is_alive(pid) {
+            let term = std::process::Command::new("kill").arg(pid.to_string()).status()?;
+            if !term.success() {
+                anyhow::bail!("Failed to signal PID {pid}; process may have already exited");
+            }
+            // S10: wait for a graceful drain (up to 30s) before cleaning up.
+            eprintln!("Waiting for gateway (PID: {pid}) to drain...");
+            let start = std::time::Instant::now();
+            let max_wait = std::time::Duration::from_secs(30);
+            while pid_is_alive(pid) {
+                if start.elapsed() > max_wait {
+                    eprintln!("[WARN] Gateway did not exit after 30s - sending SIGKILL...");
+                    let _ =
+                        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            std::fs::remove_file(pid_file)?;
+            println!(
+                "[OK] Gateway stopped (PID: {pid}, elapsed: {:.1}s)",
+                start.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "[WARN] Stale PID file: {} (PID {pid} is not running); removing it",
+            pid_file.display()
+        );
+        let _ = std::fs::remove_file(pid_file);
+    } else {
+        eprintln!("[INFO] No PID file at {}", pid_file.display());
     }
 
-    let pid_str = std::fs::read_to_string(pid_file)?;
-    let pid: i32 =
-        pid_str.trim().parse().map_err(|_| anyhow::anyhow!("Invalid PID in file: {}", pid_str))?;
-
-    #[cfg(unix)]
-    {
-        use std::process::Command;
-        let output = Command::new("ps").arg("-p").arg(pid.to_string()).output()?;
-
-        if output.status.success() {
-            eprintln!("[OK] Daemon is running (PID: {})", pid);
-            eprintln!(" PID file: {}", pid_file.display());
-        } else {
-            eprintln!("[FAIL] Daemon is not running");
-            eprintln!(" Stale PID file found: {} (PID: {})", pid_file.display(), pid);
-            std::process::exit(1);
+    match systemd_unit_active() {
+        Some(true) => match systemd_stop_unit() {
+            Some(true) => {
+                println!("[OK] Stopped systemd user unit {SYSTEMD_UNIT}");
+                Ok(())
+            }
+            _ => anyhow::bail!("systemd unit {SYSTEMD_UNIT} is active but could not be stopped"),
+        },
+        Some(false) => anyhow::bail!(
+            "Gateway is not running (no live PID file; systemd unit {SYSTEMD_UNIT} is inactive)"
+        ),
+        None => {
+            anyhow::bail!("Gateway is not running (no live PID file; systemctl is not available)")
         }
     }
+}
 
-    #[cfg(not(unix))]
-    {
-        eprintln!("[FAIL] Daemon status check is only supported on Unix systems");
-        std::process::exit(1);
+#[cfg(not(unix))]
+fn stop_gateway(_pid_file: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("stop is only supported on Unix systems")
+}
+
+/// Report whether the gateway is running, from the PID file or systemd.
+#[cfg(unix)]
+fn check_status(pid_file: &std::path::Path) -> anyhow::Result<()> {
+    if pid_file.exists() {
+        let pid = read_pid_file(pid_file)?;
+        if pid_is_alive(pid) {
+            println!("[OK] Gateway is running (PID: {pid})");
+            println!(" PID file: {}", pid_file.display());
+            return Ok(());
+        }
+        eprintln!("[WARN] Stale PID file: {} (PID {pid} is not running)", pid_file.display());
+    } else {
+        eprintln!("[INFO] No PID file at {}", pid_file.display());
     }
 
-    Ok(())
+    match systemd_unit_active() {
+        Some(true) => {
+            println!("[OK] Gateway is running (systemd user unit {SYSTEMD_UNIT})");
+            Ok(())
+        }
+        Some(false) => anyhow::bail!(
+            "Gateway is not running (no live PID file; systemd unit {SYSTEMD_UNIT} is inactive)"
+        ),
+        None => {
+            anyhow::bail!("Gateway is not running (no live PID file; systemctl is not available)")
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_status(_pid_file: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("status is only supported on Unix systems")
 }
 
 // fix#52: Unit tests for file watcher 5-layer protection stack
