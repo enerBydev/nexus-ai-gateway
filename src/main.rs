@@ -13,6 +13,7 @@ mod health;
 mod ir;
 mod models;
 mod paths;
+mod provider;
 mod proxy;
 mod reasoning;
 mod scan;
