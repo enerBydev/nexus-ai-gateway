@@ -16,17 +16,47 @@
 
 use crate::config::{Config, ThinkingMechanism, UpstreamType};
 
-/// Global reasoning policy: use the highest effort representable by the target, never the
-/// Claude level blindly. The supported-level registry is deliberately exact and small.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Reasoning effort policy for a target model (COR-09).
+///
+/// The Claude level is never forwarded blindly: whatever the policy picks is first
+/// checked against the target's exact supported-level registry, and a level the target
+/// does not declare is never sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Variants are consumed by the COR-07 provider skeleton and tests.
 pub enum EffortPolicy {
+    /// Forward the client's requested effort, but only when the target supports it.
+    Inherit,
+    /// Force this exact level, but only when the target supports it.
+    Force(String),
+    /// Highest level the target supports (the pre-COR-09 default behavior).
     MaxSupported,
 }
 
 impl EffortPolicy {
-    fn select(self, supported: &'static [&'static str]) -> Option<&'static str> {
-        match self {
-            EffortPolicy::MaxSupported => supported.last().copied(),
+    /// Resolve the effort to send to a target that declares `supported` levels.
+    ///
+    /// `None` means "send no effort field": either the policy has nothing to send or
+    /// the requested level is not representable by this target. A guess is never sent.
+    #[allow(dead_code)] // Used by the COR-07 provider skeleton (ThinkingRequest) and tests.
+    pub fn resolve(
+        &self,
+        supported: &'static [&'static str],
+        client_effort: Option<&str>,
+    ) -> Option<String> {
+        let level = match self {
+            EffortPolicy::Inherit => client_effort?,
+            EffortPolicy::Force(level) => level.as_str(),
+            EffortPolicy::MaxSupported => return supported.last().map(|level| level.to_string()),
+        };
+        if supported.contains(&level) {
+            Some(level.to_string())
+        } else {
+            tracing::warn!(
+                "[EFFORT] requested level '{}' is not supported by this target (supported: {:?}) — dropping",
+                level,
+                supported
+            );
+            None
         }
     }
 }
@@ -34,7 +64,7 @@ impl EffortPolicy {
 /// Catalogued effort levels, ordered from least to most capable. Unknown targets return an
 /// empty list and therefore receive no effort field. NIM acceptance remains covered by wire
 /// tests; a live provider probe is still required before expanding this registry.
-fn supported_effort_levels(target_model: &str) -> &'static [&'static str] {
+pub(crate) fn supported_effort_levels(target_model: &str) -> &'static [&'static str] {
     match target_model {
         "nvidia/nemotron-3-ultra-550b-a55b" => &["none", "medium", "high"],
         _ => &[],
@@ -43,7 +73,7 @@ fn supported_effort_levels(target_model: &str) -> &'static [&'static str] {
 
 /// Maximum effort to expose for this target under `EffortPolicy::MaxSupported`.
 pub(crate) fn max_supported_effort(target_model: &str) -> Option<&'static str> {
-    EffortPolicy::MaxSupported.select(supported_effort_levels(target_model))
+    supported_effort_levels(target_model).last().copied()
 }
 
 /// Resolved reasoning activation for one request.
@@ -374,5 +404,48 @@ mod tests {
         assert!(a.has_thinking);
         assert!(a.chat_template_kwargs.is_none());
         assert!(a.thinking.is_some());
+    }
+
+    // =======================================================================
+    // COR-09: EffortPolicy variants
+    // =======================================================================
+
+    const LEVELS: &[&str] = &["none", "medium", "high"];
+
+    #[test]
+    fn max_supported_picks_the_highest_declared_level() {
+        assert_eq!(
+            EffortPolicy::MaxSupported.resolve(LEVELS, Some("none")),
+            Some("high".to_string())
+        );
+        assert_eq!(EffortPolicy::MaxSupported.resolve(&[], Some("high")), None);
+    }
+
+    #[test]
+    fn inherit_forwards_only_a_supported_client_level() {
+        assert_eq!(
+            EffortPolicy::Inherit.resolve(LEVELS, Some("medium")),
+            Some("medium".to_string())
+        );
+        assert_eq!(EffortPolicy::Inherit.resolve(LEVELS, Some("ultra")), None);
+        assert_eq!(EffortPolicy::Inherit.resolve(LEVELS, None), None);
+    }
+
+    #[test]
+    fn force_sends_only_when_the_target_declares_the_level() {
+        assert_eq!(
+            EffortPolicy::Force("high".into()).resolve(LEVELS, None),
+            Some("high".to_string())
+        );
+        assert_eq!(EffortPolicy::Force("ultra".into()).resolve(LEVELS, None), None);
+        assert_eq!(EffortPolicy::Force("high".into()).resolve(&[], None), None);
+    }
+
+    #[test]
+    fn supported_effort_registry_is_exact() {
+        assert_eq!(supported_effort_levels("nvidia/nemotron-3-ultra-550b-a55b"), LEVELS);
+        assert_eq!(supported_effort_levels("unknown/model"), &[] as &[&str]);
+        assert_eq!(max_supported_effort("nvidia/nemotron-3-ultra-550b-a55b"), Some("high"));
+        assert_eq!(max_supported_effort("unknown/model"), None);
     }
 }
