@@ -623,62 +623,68 @@ pub(crate) fn create_sse_stream(
                                     }
 
                                     if let Some(usage) = &chunk.usage {
-                                        calibration.update(
+                                        // COR-26: upstream usage is authoritative when it
+                                        // reports a real prompt count; it also feeds the
+                                        // per-model calibration. A missing or zero block
+                                        // must never clobber the precheck estimate.
+                                        if let Some(real_prompt) = tokenizer::observe_upstream_usage(
+                                            &calibration,
                                             &nim_model_name,
                                             raw_tiktoken_estimate,
-                                            usage.prompt_tokens,
-                                        );
-                                        accumulated_input_tokens = usage.prompt_tokens;
-                                        accumulated_output_tokens = usage.completion_tokens;
-                                        // Issue #40: capture cached tokens when upstream reports them
-                                        accumulated_cached_tokens = usage.prompt_tokens_details
-                                            .as_ref()
-                                            .map(|d| d.cached_tokens)
-                                            .unwrap_or(0);
+                                            Some(usage),
+                                        ) {
+                                            accumulated_input_tokens = real_prompt;
+                                            accumulated_output_tokens = usage.completion_tokens;
+                                            // Issue #40: capture cached tokens when upstream reports them
+                                            accumulated_cached_tokens = usage.prompt_tokens_details
+                                                .as_ref()
+                                                .map(|d| d.cached_tokens)
+                                                .unwrap_or(0);
 
-                                        // FIX 2: Check if context is nearly full AFTER successful retry.
-                                        // When Fixable retry succeeds (reducing max_tokens), the request
-                                        // completes but context keeps growing. If scaled tokens exceed the
-                                        // configurable threshold (default 90%) of CC's context window, emit
-                                        // an error event so CC shows "Use /compact".
-                                        // Only .input needed; output=0 because input/output scaling are independent
-                                        let scaled_for_check = scale_token_usage(usage.prompt_tokens, 0, upstream_ctx, cc_ctx, "streaming-overflow").input;
-                                        let context_threshold_pct = crate::proxy::get_overflow_threshold_pct();
-                                        let context_threshold = cc_context_window * context_threshold_pct / 100;
-                                        if scaled_for_check > context_threshold {
-                                            tracing::warn!(
-                                                "[WARN] Context nearly full ({} scaled tokens = {}% of {}K, threshold={}%) — emitting error to trigger /compact",
-                                                scaled_for_check,
-                                                scaled_for_check * 100 / cc_context_window,
-                                                cc_context_window / 1000,
-                                                context_threshold_pct
-                                            );
-                                            // Close any open content block before emitting error
-                                            if current_block_type.is_some() {
-                                                let stop_block = json!({"type": "content_block_stop", "index": content_index});
-                                                yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n", serde_json::to_string(&stop_block).unwrap_or_default())));
-                                            }
-                                            // Emit error event with invalid_request_error type
-                                            // CC treats this as non-retryable and shows "Use /compact" to user
-                                            let error_event = json!({
-                                                "type": "error",
-                                                "error": {
-                                                    "type": "invalid_request_error",
-                                                    "message": format!(
-                                                        "Context window {}% full ({}/{}K, threshold={}%). Use /compact to reduce context.",
-                                                        scaled_for_check * 100 / cc_context_window,
-                                                        scaled_for_check / 1000,
-                                                        cc_context_window / 1000,
-                                                        context_threshold_pct
-                                                    )
+                                            // FIX 2: Check if context is nearly full AFTER successful retry.
+                                            // When Fixable retry succeeds (reducing max_tokens), the request
+                                            // completes but context keeps growing. If scaled tokens exceed the
+                                            // configurable threshold (default 90%) of CC's context window, emit
+                                            // an error event so CC shows "Use /compact".
+                                            // Only .input needed; output=0 because input/output scaling are independent
+                                            let scaled_for_check = scale_token_usage(real_prompt, 0, upstream_ctx, cc_ctx, "streaming-overflow").input;
+                                            let context_threshold_pct = crate::proxy::get_overflow_threshold_pct();
+                                            let context_threshold = cc_context_window * context_threshold_pct / 100;
+                                            if scaled_for_check > context_threshold {
+                                                tracing::warn!(
+                                                    "[WARN] Context nearly full ({} scaled tokens = {}% of {}K, threshold={}%) — emitting error to trigger /compact",
+                                                    scaled_for_check,
+                                                    scaled_for_check * 100 / cc_context_window,
+                                                    cc_context_window / 1000,
+                                                    context_threshold_pct
+                                                );
+                                                // Close any open content block before emitting error
+                                                if current_block_type.is_some() {
+                                                    let stop_block = json!({"type": "content_block_stop", "index": content_index});
+                                                    yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n", serde_json::to_string(&stop_block).unwrap_or_default())));
                                                 }
-                                            });
-                                            yield Ok(Bytes::from(format!("event: error\ndata: {}\n\n", serde_json::to_string(&error_event).unwrap_or_default())));
-                                            // Clean stream termination
-                                            let stop_event = json!({"type": "message_stop"});
-                                            yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
-                                            finalized = true;
-                                            break;
+                                                // Emit error event with invalid_request_error type
+                                                // CC treats this as non-retryable and shows "Use /compact" to user
+                                                let error_event = json!({
+                                                    "type": "error",
+                                                    "error": {
+                                                        "type": "invalid_request_error",
+                                                        "message": format!(
+                                                            "Context window {}% full ({}/{}K, threshold={}%). Use /compact to reduce context.",
+                                                            scaled_for_check * 100 / cc_context_window,
+                                                            scaled_for_check / 1000,
+                                                            cc_context_window / 1000,
+                                                            context_threshold_pct
+                                                        )
+                                                    }
+                                                });
+                                                yield Ok(Bytes::from(format!("event: error\ndata: {}\n\n", serde_json::to_string(&error_event).unwrap_or_default())));
+                                                // Clean stream termination
+                                                let stop_event = json!({"type": "message_stop"});
+                                                yield Ok(Bytes::from(format!("event: message_stop\ndata: {}\n\n", serde_json::to_string(&stop_event).unwrap_or_default())));
+                                                finalized = true;
+                                                break;
+                                            }
                                         }
                                     }
 
@@ -692,9 +698,9 @@ pub(crate) fn create_sse_stream(
                                                     model: original_model_owned.clone(),
                                                     usage: anthropic::Usage {
                                                         input_tokens: {
-                                                            let start_input = chunk.usage.as_ref()
-                                                                .map(|u| u.prompt_tokens)
-                                                                .filter(|&t| t > 0)
+                                                            // COR-26: upstream usage wins when real,
+                                                            // else the calibrated precheck estimate.
+                                                            let start_input = tokenizer::authoritative_prompt_tokens(chunk.usage.as_ref())
                                                                 .unwrap_or(estimated_input_tokens);
                                                             // Only .input needed; output=0 because message_start has no output tokens yet
                                                             let scaled_start = scale_token_usage(start_input, 0, upstream_ctx, cc_ctx, "streaming-start");
@@ -1305,8 +1311,11 @@ mod reasoning_transducer_stream_tests {
     }
 
     /// Drive the real SSE translation over the given upstream chunks; returns all
-    /// client-facing bytes joined.
-    async fn run(chunks: Vec<Bytes>) -> String {
+    /// client-facing bytes joined plus the calibration handle the stream updated.
+    async fn run_with(
+        chunks: Vec<Bytes>,
+        calibration: CalibrationFactors,
+    ) -> (String, CalibrationFactors) {
         let upstream = futures::stream::iter(chunks.into_iter().map(Ok::<_, reqwest::Error>));
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let permit = semaphore.acquire_owned().await.unwrap();
@@ -1320,8 +1329,9 @@ mod reasoning_transducer_stream_tests {
             100,
             "test-model".to_string(),
             "default".to_string(),
-            CalibrationFactors::new(),
-            200_000,
+            calibration.clone(),
+            // Equal windows: no token scaling, so usage numbers are comparable.
+            180_000,
             180_000,
             &cb_map,
             "test-model".to_string(),
@@ -1334,7 +1344,44 @@ mod reasoning_transducer_stream_tests {
         while let Some(item) = stream.next().await {
             out.push_str(&String::from_utf8_lossy(&item.expect("stream items are Ok")));
         }
-        out
+        (out, calibration)
+    }
+
+    async fn run(chunks: Vec<Bytes>) -> String {
+        run_with(chunks, CalibrationFactors::new()).await.0
+    }
+
+    /// `usage` object of the terminal `message_delta` event, if any.
+    fn message_delta_usage(out: &str) -> serde_json::Value {
+        for event in out.split("\n\n") {
+            if event.contains("event: message_delta") {
+                let data = event
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .expect("message_delta has a data line");
+                return serde_json::from_str::<serde_json::Value>(data).expect("valid JSON")
+                    ["usage"]
+                    .clone();
+            }
+        }
+        panic!("no message_delta in stream: {out}");
+    }
+
+    /// A final usage-only chunk (vLLM/NIM shape: empty choices).
+    fn usage_chunk(prompt: u32, completion: u32) -> Bytes {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion
+            }
+        });
+        Bytes::from(format!("data: {}\n\n", serde_json::to_string(&body).unwrap()))
     }
 
     #[tokio::test]
@@ -1402,5 +1449,87 @@ mod reasoning_transducer_stream_tests {
 
         assert!(out.contains("tail"), "{out}");
         assert!(out.contains("<prev"), "incomplete candidate is literal text at EOF: {out}");
+    }
+
+    // ── COR-26: upstream usage is authoritative for accounting/calibration ──
+
+    #[tokio::test]
+    async fn upstream_usage_overrides_the_estimate_in_message_delta() {
+        let out = run(vec![
+            chunk(json!({"content": "hi"}), None),
+            usage_chunk(250, 7),
+            chunk(json!({}), Some("stop")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        let usage = message_delta_usage(&out);
+        assert_eq!(usage["input_tokens"], 250, "upstream count wins over the estimate");
+        assert_eq!(usage["output_tokens"], 7);
+    }
+
+    #[tokio::test]
+    async fn missing_usage_reports_the_estimate() {
+        let out = run(vec![
+            chunk(json!({"content": "hi"}), None),
+            chunk(json!({}), Some("stop")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        let usage = message_delta_usage(&out);
+        assert_eq!(usage["input_tokens"], 100, "no upstream usage -> precheck estimate");
+        assert_eq!(usage["output_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn zero_usage_never_clobbers_the_estimate() {
+        // Some upstreams emit a placeholder zero block before the real one (or instead).
+        let out = run(vec![
+            chunk(json!({"content": "hi"}), None),
+            usage_chunk(0, 0),
+            chunk(json!({}), Some("stop")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        let usage = message_delta_usage(&out);
+        assert_eq!(usage["input_tokens"], 100, "a zero block is not evidence of an empty request");
+    }
+
+    #[tokio::test]
+    async fn upstream_usage_trains_the_model_calibration() {
+        let calibration = CalibrationFactors::new();
+        let (_, calibration) = run_with(
+            vec![
+                chunk(json!({"content": "hi"}), None),
+                usage_chunk(200, 5),
+                chunk(json!({}), Some("stop")),
+                Bytes::from("data: [DONE]\n\n"),
+            ],
+            calibration,
+        )
+        .await;
+
+        assert_eq!(calibration.observation_count("test-model"), 1);
+        assert!(calibration.get("test-model") > 1.0);
+    }
+
+    #[tokio::test]
+    async fn zero_usage_does_not_train_calibration() {
+        let calibration = CalibrationFactors::new();
+        let (_, calibration) = run_with(
+            vec![
+                chunk(json!({"content": "hi"}), None),
+                usage_chunk(0, 0),
+                chunk(json!({}), Some("stop")),
+                Bytes::from("data: [DONE]\n\n"),
+            ],
+            calibration,
+        )
+        .await;
+
+        assert_eq!(calibration.observation_count("test-model"), 0);
+        assert!((calibration.get("test-model") - 1.0).abs() < f64::EPSILON);
     }
 }

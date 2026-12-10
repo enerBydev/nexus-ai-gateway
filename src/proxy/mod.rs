@@ -463,6 +463,8 @@ pub async fn proxy_handler(
             context_limit,          // FIX 6: pass context_limit for token scaling
             cc_context_window,      // Issue #28: resolved dynamically
             client_headers.clone(), // Issue #35 F5: forward client headers for Anthropic upstreams
+            calibration,            // COR-26: learn from authoritative upstream usage
+            estimated_input,        // COR-26: the precheck estimate it corrects
         )
         .await
     };

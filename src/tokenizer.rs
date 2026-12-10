@@ -249,6 +249,30 @@ impl CalibrationFactors {
     }
 }
 
+/// COR-26: authoritative prompt count from an upstream usage block. Upstream usage
+/// wins over the local estimate whenever it reports a real prompt count; a missing
+/// block (upstream omitted it) or an all-zero one (degenerate 200 / placeholder
+/// chunk) is not evidence of an empty request, so `None` is returned and the caller
+/// keeps the tiktoken estimate. The context precheck always runs before any upstream
+/// reply exists, so it necessarily stays an estimate.
+pub fn authoritative_prompt_tokens(upstream: Option<&crate::models::openai::Usage>) -> Option<u32> {
+    upstream.map(|u| u.prompt_tokens).filter(|&t| t > 0)
+}
+
+/// COR-26: feed the upstream-reported prompt count into the per-model calibration.
+/// Returns the authoritative count when one exists (and records an EMA observation),
+/// or `None` when the usage block is absent/zero and the estimate stays in force.
+pub fn observe_upstream_usage(
+    calibration: &CalibrationFactors,
+    model: &str,
+    tiktoken_estimate: u32,
+    upstream: Option<&crate::models::openai::Usage>,
+) -> Option<u32> {
+    let real = authoritative_prompt_tokens(upstream)?;
+    calibration.update(model, tiktoken_estimate, real);
+    Some(real)
+}
+
 #[cfg(test)]
 #[path = "tokenizer_test.rs"]
 mod tokenizer_test;
