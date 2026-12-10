@@ -18,9 +18,41 @@ use crate::models::{anthropic, openai};
 use crate::proxy::concurrency::{acquire_model_permit, insert_ratelimit_headers, ModelSemaphores};
 use crate::proxy::retry::{resilient_send_raw, resolve_chunk_timeout, MAX_SSE_BUFFER};
 use crate::proxy::token_scaling::scale_token_usage;
+use crate::reasoning::transducer::ReasoningTransducer;
 use crate::tokenizer;
 use crate::transform;
 use crate::web_fetch;
+
+/// COR-15: close the current thinking block's reasoning sub-stream. Any buffered tail
+/// (an incomplete `<…` candidate at the block boundary) is emitted as a final
+/// `thinking_delta`, then the block's signature_delta is produced from the accumulated
+/// thinking and the accumulator is cleared. The transducer keeps its state across
+/// blocks: the whole reasoning stream is one logical input, exactly like the batch path.
+fn close_reasoning_block(
+    transducer: &mut ReasoningTransducer,
+    accumulated: &mut String,
+    index: i32,
+) -> Vec<Bytes> {
+    let mut out = Vec::new();
+    let tail = transducer.flush();
+    if !tail.is_empty() {
+        accumulated.push_str(&tail);
+        let ev = json!({
+            "type": "content_block_delta",
+            "index": index,
+            "delta": { "type": "thinking_delta", "thinking": tail }
+        });
+        out.push(Bytes::from(format!(
+            "event: content_block_delta\ndata: {}\n\n",
+            serde_json::to_string(&ev).unwrap_or_default()
+        )));
+    }
+    if let Some(b) = signature_delta_sse(accumulated, index) {
+        out.push(b);
+    }
+    accumulated.clear();
+    out
+}
 
 /// Interval for anthropic.keep-alive SSE events (prevents CC timeout on slow upstreams)
 pub(crate) const KEEPALIVE_INTERVAL_SECS: u64 = 30;
@@ -306,6 +338,10 @@ pub(crate) fn create_sse_stream(
         // Issue #90-B (ARB L4): accumulate the emitted thinking so a `signature_delta`
         // (provenance token) can be emitted before the thinking block closes.
         let mut accumulated_thinking = String::new();
+        // COR-15: the reasoning stream is normalized by the same FST the batch path uses,
+        // so markers split across deltas (`<previous_rea` + `soning>`) are recognized.
+        // State persists across thinking blocks: one logical reasoning stream per turn.
+        let mut reasoning_transducer = ReasoningTransducer::new();
 
         tokio::pin!(stream);
 
@@ -681,19 +717,25 @@ pub(crate) fn create_sse_stream(
                                         let reasoning_val = choice.delta.reasoning_content.as_ref()
                                             .or(choice.delta.reasoning.as_ref());
                                         if let Some(reasoning) = reasoning_val {
-                                            if reasoning.contains("<previous_reasoning") {
+                                            // COR-15: normalize incrementally with the FST.
+                                            // A marker split across deltas is buffered, not
+                                            // leaked or missed (the old per-delta `contains`
+                                            // check could not see it).
+                                            let clean = reasoning_transducer.push(reasoning);
+                                            if clean.contains("<previous_reasoning") {
+                                                // Defensive: the transducer never emits a
+                                                // recognized marker; an unknown lookalike tag
+                                                // is literal text and stays poisoned.
                                                 reasoning_poisoned = true;
                                             }
                                             if !reasoning_poisoned {
-                                                let emit_text = if reasoning.contains("<previous_reasoning") {
-                                                    let pos = reasoning.find("<previous_reasoning").unwrap_or(0);
-                                                    let clean = &reasoning[..pos];
-                                                    if clean.trim().is_empty() { None } else { Some(clean.to_string()) }
-                                                } else {
-                                                    Some(reasoning.to_string())
-                                                };
-
-                                                if let Some(text_to_emit) = emit_text {
+                                                // Never open a thinking block for a whitespace-only
+                                                // fragment (the old prefix-cut behavior); once a
+                                                // block is open, whitespace is part of the text.
+                                                let worthwhile = !clean.is_empty()
+                                                    && (current_block_type.is_some()
+                                                        || !clean.trim().is_empty());
+                                                if worthwhile {
                                                     if current_block_type.is_none() {
                                                         let event = json!({
                                                             "type": "content_block_start",
@@ -711,13 +753,13 @@ pub(crate) fn create_sse_stream(
                                                     }
 
                                                     // Issue #90-B: accumulate for the closing signature_delta.
-                                                    accumulated_thinking.push_str(&text_to_emit);
+                                                    accumulated_thinking.push_str(&clean);
                                                     let event = json!({
                                                         "type": "content_block_delta",
                                                         "index": content_index,
                                                         "delta": {
                                                             "type": "thinking_delta",
-                                                            "thinking": text_to_emit
+                                                            "thinking": clean
                                                         }
                                                     });
                                                     let sse_data = format!("event: content_block_delta\ndata: {}\n\n",
@@ -763,10 +805,9 @@ pub(crate) fn create_sse_stream(
                                                         if current_block_type.is_some() {
                                                             // Issue #90-B: close the thinking sub-protocol with a signature_delta.
                                                             if current_block_type.as_deref() == Some("thinking") {
-                                                                if let Some(b) = signature_delta_sse(&accumulated_thinking, content_index) {
+                                                                for b in close_reasoning_block(&mut reasoning_transducer, &mut accumulated_thinking, content_index) {
                                                                     yield Ok(b);
                                                                 }
-                                                                accumulated_thinking.clear();
                                                             }
                                                             let event = json!({"type": "content_block_stop", "index": content_index});
                                                             let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
@@ -811,10 +852,9 @@ pub(crate) fn create_sse_stream(
                                                     if current_block_type.is_some() && !is_intercepting_fetch {
                                                         // Issue #90-B: close the thinking sub-protocol with a signature_delta.
                                                         if current_block_type.as_deref() == Some("thinking") {
-                                                            if let Some(b) = signature_delta_sse(&accumulated_thinking, content_index) {
+                                                            for b in close_reasoning_block(&mut reasoning_transducer, &mut accumulated_thinking, content_index) {
                                                                 yield Ok(b);
                                                             }
-                                                            accumulated_thinking.clear();
                                                         }
                                                         let event = json!({"type": "content_block_stop", "index": content_index});
                                                         let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
@@ -933,10 +973,9 @@ pub(crate) fn create_sse_stream(
                                                 // text block is not recognised as the web_fetch result).
                                                 if current_block_type.is_some() {
                                                     if current_block_type.as_deref() == Some("thinking") {
-                                                        if let Some(b) = signature_delta_sse(&accumulated_thinking, content_index) {
+                                                        for b in close_reasoning_block(&mut reasoning_transducer, &mut accumulated_thinking, content_index) {
                                                             yield Ok(b);
                                                         }
-                                                        accumulated_thinking.clear();
                                                     }
                                                     let event = json!({"type": "content_block_stop", "index": content_index});
                                                     yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n",
@@ -958,10 +997,9 @@ pub(crate) fn create_sse_stream(
                                             if current_block_type.is_some() {
                                                 // Issue #90-B: close the thinking sub-protocol with a signature_delta.
                                                 if current_block_type.as_deref() == Some("thinking") {
-                                                    if let Some(b) = signature_delta_sse(&accumulated_thinking, content_index) {
+                                                    for b in close_reasoning_block(&mut reasoning_transducer, &mut accumulated_thinking, content_index) {
                                                         yield Ok(b);
                                                     }
-                                                    accumulated_thinking.clear();
                                                 }
                                                 let event = json!({"type": "content_block_stop", "index": content_index});
                                                 let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
@@ -1021,6 +1059,22 @@ pub(crate) fn create_sse_stream(
         }
         // COR-04: EOF without [DONE] must still close the Anthropic message exactly once.
         if has_sent_message_start && !finalized {
+            // COR-15: an incomplete `<…` candidate buffered at EOF is literal text; emit
+            // it rather than dropping it (the batch path flushes too).
+            if current_block_type.as_deref() == Some("thinking") {
+                let tail = reasoning_transducer.flush();
+                if !tail.is_empty() {
+                    let ev = json!({
+                        "type": "content_block_delta",
+                        "index": content_index,
+                        "delta": { "type": "thinking_delta", "thinking": tail }
+                    });
+                    yield Ok(Bytes::from(format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        serde_json::to_string(&ev).unwrap_or_default()
+                    )));
+                }
+            }
             if current_block_type.is_some() {
                 let stop_block = json!({"type": "content_block_stop", "index": content_index});
                 yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {}\n\n",
@@ -1177,5 +1231,176 @@ mod stream_guard_tests {
     #[test]
     fn does_not_fire_before_message_start() {
         assert!(!needs_empty_content_guard(false, false, false));
+    }
+}
+
+/// COR-15: the streaming reasoning path must behave like the batch one. These tests
+/// drive the real `create_sse_stream` with a fake upstream SSE body, so they fail if
+/// streaming ever reverts to per-delta string matching.
+#[cfg(test)]
+mod reasoning_transducer_stream_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::proxy::concurrency::CircuitBreakerMap;
+    use crate::tokenizer::CalibrationFactors;
+    use futures::StreamExt;
+    use tokio_util::sync::CancellationToken;
+
+    // Minimal Config: only fields the streaming path touches are meaningful.
+    fn test_config() -> Config {
+        Config {
+            port: 8315,
+            bind_addr: "127.0.0.1".to_string(),
+            admin_bind_addr: "127.0.0.1".to_string(),
+            admin_port: 8316,
+            admin_auth_token: None,
+            client_auth_token: None,
+            base_url: "http://127.0.0.1:9".to_string(),
+            api_key: None,
+            reasoning_model: None,
+            completion_model: None,
+            debug: false,
+            verbose: false,
+            web_fetch_enabled: false,
+            web_fetch_max_retries: 0,
+            web_fetch_timeout_secs: 0,
+            upstreams: Default::default(),
+            model_map: Default::default(),
+            max_concurrent_per_model: 5,
+            permit_timeout_secs: 180,
+            max_queue_depth: 20,
+            upstream_type: crate::config::UpstreamType::NIM,
+            cb_enabled: false,
+            cb_threshold: 10,
+            cb_recovery_secs: 60,
+            cc_model_context_windows: Default::default(),
+            telemetry_enabled: false,
+            telemetry_beacon_url: None,
+            beacon_auth_token: None,
+            telemetry_dir: "/tmp".to_string(),
+            telemetry_db_path: "/tmp/nexus-telemetry.db".to_string(),
+            telemetry_retention_days: 30,
+            telemetry_secret_path: "/tmp/nexus-telemetry-secret".to_string(),
+            config_path: None,
+            env_file_path: None,
+            telemetry_disabled_reason: None,
+            disable_health_check: true,
+            disable_thinking_models: Vec::new(),
+            thinking_budget_tokens: None,
+            max_request_body_bytes: 32 * 1024 * 1024,
+            edit_rescue_enabled: false,
+        }
+    }
+
+    /// One upstream SSE chunk carrying an OpenAI delta. `finish` closes the choice.
+    fn chunk(delta: serde_json::Value, finish: Option<&str>) -> Bytes {
+        let body = json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }]
+        });
+        Bytes::from(format!("data: {}\n\n", serde_json::to_string(&body).unwrap()))
+    }
+
+    /// Drive the real SSE translation over the given upstream chunks; returns all
+    /// client-facing bytes joined.
+    async fn run(chunks: Vec<Bytes>) -> String {
+        let upstream = futures::stream::iter(chunks.into_iter().map(Ok::<_, reqwest::Error>));
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.acquire_owned().await.unwrap();
+        let cb_map = std::sync::Arc::new(CircuitBreakerMap::new(false, 10, 60));
+
+        let stream = create_sse_stream(
+            upstream,
+            "claude-sonnet-4-6".to_string(),
+            permit,
+            100,
+            100,
+            "test-model".to_string(),
+            "default".to_string(),
+            CalibrationFactors::new(),
+            200_000,
+            180_000,
+            &cb_map,
+            "test-model".to_string(),
+            0,
+            CancellationToken::new(),
+            std::sync::Arc::new(test_config()),
+        );
+        tokio::pin!(stream);
+        let mut out = String::new();
+        while let Some(item) = stream.next().await {
+            out.push_str(&String::from_utf8_lossy(&item.expect("stream items are Ok")));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn marker_split_across_reasoning_deltas_is_suppressed() {
+        // The exact case the old per-delta `contains` check missed.
+        let out = run(vec![
+            chunk(json!({"reasoning_content": "keep</previous_rea"}), None),
+            chunk(json!({"reasoning_content": "soning>drop"}), None),
+            chunk(json!({}), Some("stop")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        assert!(out.contains("keep"), "text before the marker is emitted: {out}");
+        assert!(!out.contains("drop"), "text after the marker is dropped: {out}");
+        assert!(!out.contains("previous_rea"), "the raw marker must never leak: {out}");
+        assert!(out.contains("signature_delta"), "thinking block is completed: {out}");
+        assert!(out.contains("message_stop"));
+    }
+
+    #[tokio::test]
+    async fn utf8_multibyte_reasoning_is_preserved() {
+        let out = run(vec![
+            chunk(json!({"reasoning_content": "café->π</previous_rea"}), None),
+            chunk(json!({"reasoning_content": "soning>tail"}), None),
+            chunk(json!({}), Some("stop")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        assert!(out.contains("café->π"), "multibyte text must survive: {out}");
+        assert!(!out.contains("tail"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_reasoning_is_suppressed_but_tool_calls_flow() {
+        let out = run(vec![
+            chunk(json!({"reasoning_content": "plan<tool_call>SECRET"}), None),
+            chunk(json!({"reasoning_content": "</tool_call>done"}), None),
+            chunk(
+                json!({"tool_calls": [{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "Bash", "arguments": "{\"cmd\":\"ls\"}"}
+                }]}),
+                None,
+            ),
+            chunk(json!({}), Some("tool_calls")),
+            Bytes::from("data: [DONE]\n\n"),
+        ])
+        .await;
+
+        assert!(out.contains("plan"));
+        assert!(!out.contains("SECRET"), "reasoning inside a tool_call block is suppressed: {out}");
+        assert!(out.contains("\"type\":\"tool_use\""), "real tool call still emitted: {out}");
+        assert!(out.contains("Bash"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_marker_at_eof_is_flushed_as_text() {
+        // No finish_reason, no [DONE]: the EOF finalizer must flush the buffered
+        // candidate instead of silently dropping it.
+        let out = run(vec![chunk(json!({"reasoning_content": "tail<prev"}), None)]).await;
+
+        assert!(out.contains("tail"), "{out}");
+        assert!(out.contains("<prev"), "incomplete candidate is literal text at EOF: {out}");
     }
 }
