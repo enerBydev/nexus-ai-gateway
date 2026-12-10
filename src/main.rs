@@ -8,6 +8,7 @@ mod config_cmd;
 mod diag;
 mod error;
 mod health;
+mod ir;
 mod models;
 mod paths;
 mod proxy;

@@ -1263,4 +1263,151 @@ mod tests {
         // The helper receives only the field name: no metadata value can ever appear.
         assert!(!msg.contains("user-secret-123"));
     }
+
+    // =========================================================================
+    // COR-25: IR-backed lowering to OpenAI
+    // =========================================================================
+
+    fn ir_message(role: &str, blocks: Vec<crate::ir::IrContent>) -> crate::ir::IrMessage {
+        crate::ir::IrMessage {
+            role: crate::ir::IrRole::from_wire(role),
+            content: crate::ir::IrMessageContent::Blocks(blocks),
+            extra: json!({}),
+        }
+    }
+
+    fn text(text: &str) -> crate::ir::IrContent {
+        crate::ir::IrContent::Text { text: text.to_string(), cache_control: None }
+    }
+
+    fn lower(
+        msg: &crate::ir::IrMessage,
+    ) -> (Vec<crate::models::openai::Message>, Vec<crate::ir::IrLoss>) {
+        use crate::config::UpstreamType;
+        use crate::transform::{dialect_capabilities, lower_message_to_openai};
+        let upstream = UpstreamType::NIM;
+        lower_message_to_openai(msg, dialect_capabilities(upstream), upstream).expect("lower")
+    }
+
+    #[test]
+    fn tool_result_keeps_its_position_relative_to_text() {
+        let msg = ir_message(
+            "user",
+            vec![
+                text("before"),
+                crate::ir::IrContent::ToolResult {
+                    tool_use_id: "toolu_1".to_string(),
+                    content: crate::ir::IrToolResultContent::Text("result".to_string()),
+                    is_error: None,
+                },
+                text("after"),
+            ],
+        );
+
+        let (messages, losses) = lower(&msg);
+
+        assert_eq!(messages.len(), 3, "segments stay in order: {messages:?}");
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "tool");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(messages[2].role, "user");
+        let rendered = serde_json::to_string(&messages).unwrap();
+        let before = rendered.find("before").unwrap();
+        let result = rendered.find("result").unwrap();
+        let after = rendered.find("after").unwrap();
+        assert!(before < result && result < after, "order must match the request: {rendered}");
+        assert!(losses.is_empty());
+    }
+
+    #[test]
+    fn unknown_block_is_reported_not_dropped_silently() {
+        let unknown = crate::ir::IrContent::Unknown(json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch", "input": {}
+        }));
+        let msg = ir_message("assistant", vec![text("kept"), unknown, text("also kept")]);
+
+        let (messages, losses) = lower(&msg);
+
+        assert_eq!(
+            losses,
+            vec![crate::ir::IrLoss::UnknownBlock { block_type: "server_tool_use".to_string() }]
+        );
+        let rendered = serde_json::to_string(&messages).unwrap();
+        assert!(rendered.contains("kept") && rendered.contains("also kept"));
+    }
+
+    #[test]
+    fn image_inside_tool_result_is_reported_as_loss() {
+        let msg = ir_message(
+            "user",
+            vec![crate::ir::IrContent::ToolResult {
+                tool_use_id: "toolu_1".to_string(),
+                content: crate::ir::IrToolResultContent::Blocks(vec![
+                    text("captured: "),
+                    crate::ir::IrContent::Image {
+                        source: crate::ir::IrImageSource {
+                            source_type: "base64".to_string(),
+                            media_type: "image/png".to_string(),
+                            data: "aW1n".to_string(),
+                        },
+                    },
+                ]),
+                is_error: Some(true),
+            }],
+        );
+
+        let (messages, losses) = lower(&msg);
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].content.as_ref().map(|c| serde_json::to_string(c).unwrap()),
+            Some("\"captured: \"".to_string()),
+            "text is kept, the image is not silently turned into text"
+        );
+        assert!(losses.contains(&crate::ir::IrLoss::ToolResultImage));
+        assert!(losses.contains(&crate::ir::IrLoss::ToolResultIsError));
+    }
+
+    #[test]
+    fn tool_result_owner_is_never_reassigned() {
+        // A tool_result between two tool_use blocks must stay attached to its own id.
+        let msg = ir_message(
+            "assistant",
+            vec![
+                crate::ir::IrContent::ToolUse {
+                    id: "call_a".to_string(),
+                    name: "Bash".to_string(),
+                    input: json!({"cmd": "a"}),
+                },
+                crate::ir::IrContent::ToolResult {
+                    tool_use_id: "call_b".to_string(),
+                    content: crate::ir::IrToolResultContent::Text("b result".to_string()),
+                    is_error: None,
+                },
+                crate::ir::IrContent::ToolUse {
+                    id: "call_c".to_string(),
+                    name: "Bash".to_string(),
+                    input: json!({"cmd": "c"}),
+                },
+            ],
+        );
+
+        let (messages, _) = lower(&msg);
+
+        let ids: Vec<(String, Vec<String>)> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.role.clone(),
+                    m.tool_calls
+                        .as_ref()
+                        .map(|calls| calls.iter().map(|c| c.id.clone()).collect())
+                        .unwrap_or_else(|| vec![m.tool_call_id.clone().unwrap_or_default()]),
+                )
+            })
+            .collect();
+        assert_eq!(ids[0], ("assistant".to_string(), vec!["call_a".to_string()]));
+        assert_eq!(ids[1], ("tool".to_string(), vec!["call_b".to_string()]));
+        assert_eq!(ids[2], ("assistant".to_string(), vec!["call_c".to_string()]));
+    }
 }

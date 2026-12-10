@@ -515,6 +515,8 @@ pub async fn proxy_handler(
             cc_context_window,      // Issue #28: resolved dynamically
             client_headers.clone(), // Issue #35 F5: forward client headers for Anthropic upstreams
             capability_report,      // COR-24: effective values for headers/metrics
+            calibration,            // COR-26: learn from authoritative upstream usage
+            estimated_input,        // COR-26: the precheck estimate it corrects
         )
         .await
     };
