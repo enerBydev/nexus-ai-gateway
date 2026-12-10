@@ -4,7 +4,7 @@ Thanks for your interest in contributing!
 
 ## Development Setup
 
-- Rust stable (1.85+)
+- Rust 1.96+ (the version pinned in `rust-toolchain.toml`)
 - `cargo build` - Build the project
 - `cargo test` - Run tests
 

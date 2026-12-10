@@ -6,13 +6,13 @@ API proxy translating Anthropic Messages API to OpenAI-compatible format.
 ![NEXUS-Instances](https://img.shields.io/endpoint?url=https%3A%2F%2Fnexus-beacon-receiver.enerby212.workers.dev%2Fv1%2Fstats%2Fshield)
 [![CI](https://img.shields.io/github/actions/workflow/status/enerBydev/NEXUS-AI-Gateway/ci.yml?branch=main)](https://github.com/enerBydev/NEXUS-AI-Gateway/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.85+-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.96+-orange.svg)](https://www.rust-lang.org)
 
 ## Quick Start — For Humans
 
 ### Prerequisites
 
-- Rust 1.85+ (`rustup update`)
+- Rust 1.96+ (`rustup update`)
 - Claude Code binary installed (`claude --version`)
 - Upstream API key (NVIDIA NIM, OpenRouter, etc.)
 

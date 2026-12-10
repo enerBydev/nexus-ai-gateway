@@ -37,6 +37,8 @@ nexus-beacon-receiver/
 # Dotfiles (specific — avoid blanket .* which blocks .github/, .cargo/, etc.)
 .env
 .env.*
+# ...except the documented template, which is meant to be published.
+!.env.example
 *.env.local
 .nexus-ai-gateway.env
 .claude
