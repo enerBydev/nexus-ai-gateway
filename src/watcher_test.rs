@@ -257,29 +257,27 @@ fn layer5_atomic_bool_sighup_watcher_race() {
 }
 
 // ---------------------------------------------------------------------------
-// Config::reload signature validation (config_path parameter exists)
+// ConfigSource::reload signature validation (CLI overrides preserved)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn reload_accepts_config_path_parameter() {
-    // This test validates that Config::reload has the correct signature
-    // with config_path: Option<PathBuf>. If the signature regresses,
-    // this test won't compile, catching the regression early.
-    // We can't call reload() without a valid env, but we verify
-    // the function exists with the right parameter count by type-checking.
+fn reload_accepts_cli_overrides() {
+    // This test validates that ConfigSource::reload (COR-16: the only reload
+    // path) keeps accepting the startup CLI overrides. If the signature
+    // regresses, this test won't compile, catching the regression early.
     // The verbose fn-pointer type is the whole point of this assertion helper.
     #[allow(clippy::type_complexity)]
     fn _assert_reload_signature(
         _f: fn(
+            &crate::config::ConfigSource,
             bool,
             bool,
             Option<u16>,
             Option<String>,
-            Option<std::path::PathBuf>,
         ) -> anyhow::Result<crate::config::Config>,
     ) {
     }
-    _assert_reload_signature(crate::config::Config::reload);
+    _assert_reload_signature(crate::config::ConfigSource::reload);
 }
 
 // ---------------------------------------------------------------------------
@@ -443,12 +441,13 @@ use std::sync::Arc;
 
 #[test]
 fn reload_preserves_custom_config_path() {
-    // Regression for #45: when launched with `--config /custom.env`, the SIGHUP
-    // handler and the file watcher both call Config::reload(.., config_path).
-    // reload MUST preserve that custom path in the returned config so the *next*
-    // reload keeps using it instead of silently reverting to the default
-    // ~/.nexus-ai-gateway.env (the original bug: the path was discarded forever).
-    use crate::config::Config;
+    // Regression for #45: when launched with `--config /custom.env`, both the
+    // SIGHUP handler and the file watcher reload through the same ConfigSource.
+    // The source keeps that custom path, so the *next* reload keeps using it
+    // instead of silently reverting to the default ~/.nexus-ai-gateway.env
+    // (the original bug: the path was discarded forever).
+    use crate::config::ConfigSource;
+    use std::collections::HashMap;
     use std::io::Write;
 
     // A minimal valid env file at a non-default custom path.
@@ -459,7 +458,9 @@ fn reload_preserves_custom_config_path() {
         writeln!(f, "UPSTREAM_API_KEY=test-key").unwrap();
     }
 
-    let cfg = Config::reload(false, false, None, None, Some(path.clone()))
+    let source = ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+    let cfg = source
+        .reload(false, false, None, None)
         .expect("reload with a custom config path should succeed");
 
     assert_eq!(

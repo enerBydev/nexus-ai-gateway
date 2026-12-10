@@ -516,7 +516,9 @@ pub fn generate_env_template(scan: &CCScanResult) -> String {
         if !models.is_empty() {
             output.push_str(&format!("# --- {} ---\n", label));
             for m in &models {
-                let env_key = m.id.replace('-', "_");
+                // Reversible encoding: dots become `__` so `claude-2.1` is not
+                // confused with `claude-2-1` (COR-28).
+                let env_key = crate::config::encode_model_map_key(&m.id);
                 output.push_str(&format!("# MODEL_MAP_{}=default:<UNASSIGNED>\n", env_key));
             }
             output.push('\n');

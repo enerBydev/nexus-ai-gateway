@@ -6,13 +6,13 @@ API proxy translating Anthropic Messages API to OpenAI-compatible format.
 ![NEXUS-Instances](https://img.shields.io/endpoint?url=https%3A%2F%2Fnexus-beacon-receiver.enerby212.workers.dev%2Fv1%2Fstats%2Fshield)
 [![CI](https://img.shields.io/github/actions/workflow/status/enerBydev/NEXUS-AI-Gateway/ci.yml?branch=main)](https://github.com/enerBydev/NEXUS-AI-Gateway/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Rust](https://img.shields.io/badge/rust-1.85+-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.96+-orange.svg)](https://www.rust-lang.org)
 
 ## Quick Start — For Humans
 
 ### Prerequisites
 
-- Rust 1.85+ (`rustup update`)
+- Rust 1.96+ (`rustup update`)
 - Claude Code binary installed (`claude --version`)
 - Upstream API key (NVIDIA NIM, OpenRouter, etc.)
 
@@ -39,10 +39,10 @@ cargo run --release -- setup --quick
 ```bash
 # Foreground mode
 cargo run --release
-
-# Or daemon mode
-cargo run --release -- --daemon
 ```
+
+For a long-running background service use the systemd user unit
+(`task service-install`); there is no self-daemonizing mode.
 
 ### Point Claude Code at the Proxy
 
@@ -101,12 +101,16 @@ flowchart LR
 
 ### Model Routing Syntax
 
-Hyphens in Claude model IDs become underscores in env var names:
+Hyphens in Claude model IDs become underscores in env var names, and dots
+become double underscores, so `claude-2.1` (`CLAUDE_2__1`) cannot be confused
+with `claude-2-1` (`CLAUDE_2_1`). Keys written the old way (without `__`) keep
+working unchanged.
 
 ```bash
 MODEL_MAP_claude_opus_4_6=default:z-ai/glm5
 MODEL_MAP_claude_sonnet_4_6=bigmodel:glm-4-plus
 MODEL_MAP_claude_haiku_4_5=default:moonshotai/kimi-k2.5
+MODEL_MAP_claude_2__1=default:legacy-model   # claude-2.1
 ```
 
 Format: `MODEL_MAP_<claude_id_with_underscores>=<upstream_name>:<target_model>`
@@ -333,8 +337,8 @@ Any upstream is registered generically from `UPSTREAM_<NAME>_BASE_URL`; `default
 | `nexus-ai-gateway config show` | Display current configuration |
 | `nexus-ai-gateway config set KEY VALUE` | Modify a setting |
 | `nexus-ai-gateway config test` | Test connectivity and mappings |
-| `nexus-ai-gateway status` | Check daemon status |
-| `nexus-ai-gateway stop` | Stop running daemon |
+| `nexus-ai-gateway status` | Check if the gateway runs (PID file or systemd unit) |
+| `nexus-ai-gateway stop` | Stop it (PID file first, otherwise the systemd unit) |
 
 ### Global Options
 
@@ -344,7 +348,6 @@ Any upstream is registered generically from `UPSTREAM_<NAME>_BASE_URL`; `default
 | `-p, --port <PORT>` | Override port |
 | `-d, --debug` | Enable debug logging |
 | `-v, --verbose` | Enable verbose logging |
-| `--daemon` | Run as background daemon |
 
 ---
 

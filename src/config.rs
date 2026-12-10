@@ -169,44 +169,49 @@ pub struct Config {
     pub edit_rescue_enabled: bool,
 }
 
-impl Config {
-    /// Return the ordered list of env file paths to load
-    fn env_file_paths(custom_path: Option<PathBuf>) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
+/// Process environment captured once, before any `.env` file is loaded into it.
+///
+/// `dotenvy` only fills in variables that are not already set, and later code
+/// (`CORS_ALLOWED_ORIGINS`, `DRAIN_TIMEOUT_SECS`, `ALLOWED_IPS`, ...) reads
+/// `std::env::var` directly, so the process environment is still populated at
+/// startup on purpose. Reloads must NOT read that mutated environment: they
+/// reuse this snapshot, so a value deleted from the file cannot survive in the
+/// process environment and the file can never win over the shell environment.
+fn process_env_snapshot() -> HashMap<String, String> {
+    static SNAPSHOT: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    SNAPSHOT.get_or_init(|| env::vars_os().map(Config::lossy_env_entry).collect()).clone()
+}
 
-        if let Some(path) = custom_path {
-            paths.push(path);
-        }
+/// Encode a Claude model id for a `MODEL_MAP_*` environment key.
+///
+/// The legacy convention mapped `-` to `_`, which cannot distinguish a dot
+/// (`claude-2.1`) from a dash (`claude-2-1`): both became `CLAUDE_2_1`.
+/// The canonical encoding extends it so it is reversible:
+/// `-` -> `_`, `.` -> `__`. Keys written the old way (no `__`) decode exactly
+/// as before, so existing `MODEL_MAP_*` entries keep working.
+pub fn encode_model_map_key(model_id: &str) -> String {
+    model_id.to_lowercase().replace('-', "_").replace('.', "__")
+}
 
-        paths.push(PathBuf::from("./.env"));
-
-        if let Ok(home) = env::var("HOME") {
-            paths.push(PathBuf::from(home).join(".nexus-ai-gateway.env"));
-        }
-
-        paths.push(PathBuf::from("/etc/nexus-ai-gateway/.env"));
-
-        paths
-    }
-
-    /// Load environment variables into a HashMap from process env and .env files
-    /// Values from later files override earlier ones
-    fn load_env_to_map(custom_path: Option<PathBuf>) -> Result<HashMap<String, String>> {
-        let mut map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
-
-        for path in Self::env_file_paths(custom_path) {
-            if path.exists() {
-                if let Ok(iter) = dotenvy::from_path_iter(&path) {
-                    for item in iter.flatten() {
-                        map.insert(item.0, item.1);
-                    }
-                }
+/// Decode a `MODEL_MAP_*` key back to a Claude model id (inverse of
+/// [`encode_model_map_key`] for ids without literal underscores).
+pub fn decode_model_map_key(raw: &str) -> String {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '_' if chars.peek() == Some(&'_') => {
+                chars.next();
+                decoded.push('.');
             }
+            '_' => decoded.push('-'),
+            other => decoded.extend(other.to_lowercase()),
         }
-
-        Ok(map)
     }
+    decoded
+}
 
+impl Config {
     /// Helper to get a value from the env map
     fn get_from_map(map: &HashMap<String, String>, key: &str) -> Option<String> {
         map.get(key).cloned()
@@ -224,13 +229,14 @@ impl Config {
     /// and Vault Agent, which all expose secrets as files.
     ///
     /// Empty files and read errors warn and fall through (never abort — another source
-    /// may cover). Uses `eprintln!` because config is built before the tracing subscriber
-    /// exists (lesson from #78), and never logs the secret itself — only the path.
+    /// may cover). Warnings go through [`crate::diag`] because config is built before the
+    /// tracing subscriber exists (lesson from #78), and never include the secret itself
+    /// — only the path.
     fn resolve_secret(direct: Option<String>, file_path: Option<String>) -> Option<String> {
         if let Some(v) = direct.filter(|s| !s.is_empty()) {
             if file_path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
-                eprintln!(
-                    "[WARN] both a direct secret and its *_FILE were set; using the direct value"
+                crate::diag::warn(
+                    "both a direct secret and its *_FILE were set; using the direct value",
                 );
             }
             return Some(v);
@@ -240,14 +246,14 @@ impl Config {
             Ok(content) => {
                 let secret = content.trim().to_string();
                 if secret.is_empty() {
-                    eprintln!("[WARN] secret file '{path}' is empty; ignoring");
+                    crate::diag::warn(format!("secret file '{path}' is empty; ignoring"));
                     None
                 } else {
                     Some(secret)
                 }
             }
             Err(e) => {
-                eprintln!("[WARN] could not read secret file '{path}': {e}");
+                crate::diag::warn(format!("could not read secret file '{path}': {e}"));
                 None
             }
         }
@@ -256,17 +262,16 @@ impl Config {
     /// Validate and normalize a bind address (Issue #78).
     /// Parses the value as an `IpAddr`; on failure warns and falls back to the safe
     /// loopback default `127.0.0.1` (parse, don't validate).
-    /// Uses `eprintln!` (not `tracing`) because this runs during config construction,
-    /// before the tracing subscriber is initialized — otherwise the warning is lost.
+    /// Warnings go through [`crate::diag`] because this can run during config
+    /// construction, before the tracing subscriber is initialized.
     pub(crate) fn normalize_bind_addr(raw: &str) -> String {
         let trimmed = raw.trim();
         match trimmed.parse::<std::net::IpAddr>() {
             Ok(_) => trimmed.to_string(),
             Err(_) => {
-                eprintln!(
-                    "[WARN] Invalid BIND_ADDR='{}' is not a valid IP address; falling back to 127.0.0.1 (loopback-only).",
-                    trimmed
-                );
+                crate::diag::warn(format!(
+                    "Invalid BIND_ADDR='{trimmed}' is not a valid IP address; falling back to 127.0.0.1 (loopback-only)."
+                ));
                 "127.0.0.1".to_string()
             }
         }
@@ -288,12 +293,12 @@ impl Config {
     /// present without `BIND_ADDR`, warn the operator (it never controlled the bind).
     fn resolve_bind_addr(bind_addr_raw: Option<String>, host_raw: Option<String>) -> String {
         if bind_addr_raw.is_none() && host_raw.is_some() {
-            // eprintln! (not tracing): emitted during config construction, before the
+            // Deferred diagnostic: emitted during config construction, before the
             // tracing subscriber exists. OSS users migrating with HOST set must see this.
-            eprintln!(
-                "[WARN] HOST is deprecated and ignored; it never controlled the listener. \
+            crate::diag::warn(
+                "HOST is deprecated and ignored; it never controlled the listener. \
                  Use BIND_ADDR instead (defaulting to 127.0.0.1). \
-                 Set BIND_ADDR=0.0.0.0 to expose on all interfaces."
+                 Set BIND_ADDR=0.0.0.0 to expose on all interfaces.",
             );
         }
         match bind_addr_raw {
@@ -316,22 +321,22 @@ impl Config {
                     Ok(limit) if limit > 0 => {
                         map.insert(model.trim().to_string(), limit);
                     }
-                    Ok(_) => tracing::warn!(
+                    Ok(_) => crate::diag::warn(format!(
                         "CC_MODEL_CONTEXT_WINDOWS: ignoring non-positive limit for '{}'",
                         model.trim()
-                    ),
-                    Err(e) => tracing::warn!(
+                    )),
+                    Err(e) => crate::diag::warn(format!(
                         "CC_MODEL_CONTEXT_WINDOWS: invalid number '{}' for '{}': {}",
                         limit_str.trim(),
                         model.trim(),
                         e
-                    ),
+                    )),
                 }
             } else {
-                tracing::warn!(
+                crate::diag::warn(format!(
                     "CC_MODEL_CONTEXT_WINDOWS: malformed entry '{}' (expected 'model:tokens')",
                     entry
-                );
+                ));
             }
         }
         map
@@ -364,7 +369,9 @@ impl Config {
                 Some(raw) => match raw.parse::<UpstreamType>() {
                     Ok(t) => Some(t),
                     Err(_) => {
-                        tracing::warn!("[WARN] Invalid UPSTREAM_{env_name}_TYPE: '{}'", raw);
+                        crate::diag::warn(format!(
+                            "[WARN] Invalid UPSTREAM_{env_name}_TYPE: '{raw}'"
+                        ));
                         None
                     }
                 },
@@ -443,11 +450,11 @@ impl Config {
             .unwrap_or(false);
 
         if base_url.ends_with("/v1") {
-            eprintln!("[WARN] WARNING: UPSTREAM_BASE_URL ends with '/v1'");
-            eprintln!("   This will result in URLs like: {}/v1/chat/completions", base_url);
-            eprintln!("   Consider removing '/v1' from UPSTREAM_BASE_URL");
-            eprintln!("   Correct: https://openrouter.ai/api");
-            eprintln!("   Wrong:   https://openrouter.ai/api/v1");
+            crate::diag::warn(format!(
+                "UPSTREAM_BASE_URL ends with '/v1': this will result in URLs like {}/v1/chat/completions. \
+                 Consider removing '/v1' (correct: https://openrouter.ai/api, wrong: https://openrouter.ai/api/v1).",
+                base_url
+            ));
         }
 
         let web_fetch_enabled = Self::get_from_map(data, "WEB_FETCH_ENABLED")
@@ -486,32 +493,56 @@ impl Config {
         //   MODEL_MAP_X=upstream:model:none       -> mechanism = Some(None)
         //   MODEL_MAP_X=upstream:model:chat_template -> mechanism = Some(ChatTemplate)
         //   MODEL_MAP_X=upstream:model:anthropic_api -> mechanism = Some(AnthropicApi)
+        // COR-28: keys are decoded with the reversible `_`/`__` codec; sorting the
+        // raw keys makes collision resolution deterministic (it used to depend on
+        // HashMap iteration order).
         let mut model_map = HashMap::new();
-        for (key, value) in data {
-            if let Some(model_id_raw) = key.strip_prefix("MODEL_MAP_") {
-                let model_id = model_id_raw.replace('_', "-").to_lowercase();
-                if let Some((upstream, rest)) = value.split_once(':') {
-                    // Only strip the last segment when it is a known mechanism: model ids may
-                    // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
-                    let (target, mechanism) = match rest.rsplit_once(':') {
-                        Some((t, m)) if !t.is_empty() => {
-                            match m.trim().parse::<ThinkingMechanism>() {
-                                Ok(tm) => (t.to_string(), Some(tm)),
-                                Err(_) => (rest.to_string(), Option::None),
-                            }
-                        }
-                        _ => (rest.to_string(), Option::None),
-                    };
-                    model_map.insert(
-                        model_id.clone(),
-                        ModelRoute {
-                            upstream_name: upstream.to_string(),
-                            target_model: target,
-                            thinking_mechanism: mechanism,
-                        },
-                    );
-                    eprintln!(" [PIN] Model map: {} -> {}:{}", model_id, upstream, value);
+        let mut model_map_origin: HashMap<String, String> = HashMap::new();
+        let mut model_map_entries: Vec<(&String, &String)> =
+            data.iter().filter(|(key, _)| key.starts_with("MODEL_MAP_")).collect();
+        model_map_entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in model_map_entries {
+            let raw_id = &key["MODEL_MAP_".len()..];
+            let model_id = decode_model_map_key(raw_id);
+            if let Some(previous) = model_map_origin.get(&model_id) {
+                let canonical = encode_model_map_key(&model_id);
+                let incoming_is_canonical = raw_id.to_lowercase() == canonical;
+                let previous_is_canonical =
+                    previous["MODEL_MAP_".len()..].to_lowercase() == canonical;
+                // The canonical spelling wins; otherwise the first sorted key wins.
+                let incoming_wins = incoming_is_canonical && !previous_is_canonical;
+                if !incoming_wins {
+                    crate::diag::warn(format!(
+                        "MODEL_MAP collision: '{}' and '{}' both decode to '{}'; keeping '{}'",
+                        previous, key, model_id, previous
+                    ));
+                    continue;
                 }
+                crate::diag::warn(format!(
+                    "MODEL_MAP collision: '{}' and '{}' both decode to '{}'; keeping canonical '{}'",
+                    previous, key, model_id, key
+                ));
+            }
+            model_map_origin.insert(model_id.clone(), key.clone());
+            if let Some((upstream, rest)) = value.split_once(':') {
+                // Only strip the last segment when it is a known mechanism: model ids may
+                // legitimately contain ':' (e.g. OpenRouter's "vendor/model:free").
+                let (target, mechanism) = match rest.rsplit_once(':') {
+                    Some((t, m)) if !t.is_empty() => match m.trim().parse::<ThinkingMechanism>() {
+                        Ok(tm) => (t.to_string(), Some(tm)),
+                        Err(_) => (rest.to_string(), Option::None),
+                    },
+                    _ => (rest.to_string(), Option::None),
+                };
+                model_map.insert(
+                    model_id.clone(),
+                    ModelRoute {
+                        upstream_name: upstream.to_string(),
+                        target_model: target,
+                        thinking_mechanism: mechanism,
+                    },
+                );
+                eprintln!(" [PIN] Model map: {} -> {}:{}", model_id, upstream, value);
             }
         }
 
@@ -534,10 +565,10 @@ impl Config {
             Some(val) => match val.parse::<UpstreamType>() {
                 Ok(t) => t,
                 Err(_) => {
-                    tracing::warn!(
+                    crate::diag::warn(format!(
                         "Invalid NEXUS_UPSTREAM_TYPE='{}' — valid values are: anthropic, nim, openai, openrouter. Defaulting to nim.",
                         val
-                    );
+                    ));
                     UpstreamType::NIM
                 }
             },
@@ -652,16 +683,16 @@ impl Config {
             if route.upstream_name != "default" {
                 if let Some(upstream) = upstreams.get(&route.upstream_name) {
                     if upstream.upstream_type.is_none() {
-                        tracing::warn!(
-                        "[WARN] Model '{}' routes to upstream '{}' but no UPSTREAM_{}_TYPE configured — using global type '{}'",
-                        model_id, route.upstream_name, route.upstream_name.to_uppercase(), upstream_type
-                    );
+                        crate::diag::warn(format!(
+                            "Model '{}' routes to upstream '{}' but no UPSTREAM_{}_TYPE configured — using global type '{}'",
+                            model_id, route.upstream_name, route.upstream_name.to_uppercase(), upstream_type
+                        ));
                     }
                 } else {
-                    tracing::warn!(
-                    "[WARN] Model '{}' routes to upstream '{}' which is not configured — will fall back to 'default'",
-                    model_id, route.upstream_name
-                );
+                    crate::diag::warn(format!(
+                        "Model '{}' routes to upstream '{}' which is not configured — will fall back to 'default'",
+                        model_id, route.upstream_name
+                    ));
                 }
             }
         }
@@ -715,7 +746,7 @@ impl Config {
             if path.exists() && dotenvy::from_path(&path).is_ok() {
                 return Some(path);
             }
-            eprintln!("[WARN] WARNING: Custom config file not found: {}", path.display());
+            crate::diag::warn(format!("Custom config file not found: {}", path.display()));
         }
 
         if let Ok(path) = dotenvy::dotenv() {
@@ -746,28 +777,11 @@ impl Config {
 
     /// Build Config from the process environment.
     ///
-    /// Precedence (BY DESIGN): shell environment wins over .env file values.
-    /// `load_dotenv()` uses dotenvy which does NOT override existing env vars,
-    /// so after loading, the process environment contains both shell and .env values with
-    /// shell taking precedence. This differs from `reload()` where .env wins
-    /// (see `load_env_to_map` which overlays .env on top of process env).
+    /// Precedence (BY DESIGN, identical at startup and on reload): the process
+    /// environment wins over `.env` file values. Both paths go through
+    /// [`ConfigSource::load`], so the precedence cannot flip between them.
     pub fn from_env_with_path(custom_path: Option<PathBuf>) -> Result<Self> {
-        // Step 1: Load .env into process env (dotenvy default: shell vars win)
-        let resolved_env_path = Self::load_dotenv(custom_path.clone());
-        if let Some(ref path) = resolved_env_path {
-            eprintln!("\u{1f4c4} Loaded config from: {}", path.display());
-        } else {
-            eprintln!("\u{2139}\u{fe0f} No .env file found, using environment variables only");
-        }
-
-        // Step 2: Collect process env into map (now includes .env, with shell precedence)
-        let map: HashMap<String, String> = env::vars_os().map(Self::lossy_env_entry).collect();
-
-        // Step 3: Parse config from the unified map (single source of truth)
-        let mut config = Self::from_map(&map)?;
-        config.config_path = custom_path;
-        config.env_file_path = resolved_env_path;
-        Ok(config)
+        ConfigSource::capture(custom_path).load()
     }
 
     /// Returns the chat completions URL for the default upstream.
@@ -897,21 +911,89 @@ impl Config {
             }
         }
     }
+}
 
-    /// Reload config from environment/dotenv file
-    /// Preserves CLI overrides (debug, verbose, port)
+/// Immutable snapshot of where configuration comes from.
+///
+/// `base_env` is the process environment as it was BEFORE any `.env` file was
+/// loaded into the process. Every build of a [`Config`] merges that snapshot
+/// with the current contents of the single resolved env file, so startup,
+/// SIGHUP and the file watcher all see the same precedence and a key deleted
+/// from the file cannot linger in the process environment.
+#[derive(Clone)]
+pub struct ConfigSource {
+    base_env: HashMap<String, String>,
+    config_path: Option<PathBuf>,
+    env_file_path: Option<PathBuf>,
+}
+
+impl ConfigSource {
+    /// Capture the process environment and resolve the env file.
+    ///
+    /// Also loads the file into the process environment (legacy behavior kept
+    /// for code that reads `std::env::var` directly), but the captured
+    /// snapshot is taken first and is what config builds use.
+    pub fn capture(custom_path: Option<PathBuf>) -> Self {
+        let base_env = process_env_snapshot();
+        let env_file_path = Config::load_dotenv(custom_path.clone());
+        if let Some(ref path) = env_file_path {
+            eprintln!("\u{1f4c4} Loaded config from: {}", path.display());
+        } else {
+            eprintln!("\u{2139}\u{fe0f} No .env file found, using environment variables only");
+        }
+        Self { base_env, config_path: custom_path, env_file_path }
+    }
+
+    /// Build a source from explicit parts (tests, embedders that manage their
+    /// own environment). No process environment is mutated.
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        base_env: HashMap<String, String>,
+        config_path: Option<PathBuf>,
+        env_file_path: Option<PathBuf>,
+    ) -> Self {
+        Self { base_env, config_path, env_file_path }
+    }
+
+    /// Current values of the env file, if it still exists.
+    fn file_env(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        if let Some(path) = &self.env_file_path {
+            if let Ok(iter) = dotenvy::from_path_iter(path) {
+                for item in iter.flatten() {
+                    map.insert(item.0, item.1);
+                }
+            }
+        }
+        map
+    }
+
+    /// One merged snapshot: file values first, process-environment snapshot wins.
+    fn merged_env(&self) -> HashMap<String, String> {
+        let mut map = self.file_env();
+        map.extend(self.base_env.clone());
+        map
+    }
+
+    /// Build a Config from the snapshot. Never mutates global state; an
+    /// invalid result leaves the caller's active config untouched.
+    pub fn load(&self) -> Result<Config> {
+        let mut config = Config::from_map(&self.merged_env())?;
+        config.config_path = self.config_path.clone();
+        config.env_file_path = self.env_file_path.clone();
+        Ok(config)
+    }
+
+    /// Rebuild the config, preserving CLI overrides that cannot be re-read
+    /// from the environment (they were parsed from argv at startup).
     pub fn reload(
+        &self,
         cli_debug: bool,
         cli_verbose: bool,
         cli_port: Option<u16>,
         cli_bind: Option<String>,
-        config_path: Option<PathBuf>,
-    ) -> Result<Self> {
-        let env_map = Self::load_env_to_map(config_path.clone())?;
-        let mut config = Self::from_map(&env_map)?;
-        // fix#52 (CodeRabbit): Preserve config_path so subsequent reloads
-        // (SIGHUP/watcher) still use the custom --config path
-        config.config_path = config_path;
+    ) -> Result<Config> {
+        let mut config = self.load()?;
         if cli_debug {
             config.debug = true;
         }
@@ -928,6 +1010,23 @@ impl Config {
             config.bind_addr = bind;
         }
         Ok(config)
+    }
+
+    /// Build a candidate config and swap it in only when it is valid.
+    /// Returns the previous model-map size on success; on error the shared
+    /// config still holds the previous complete snapshot.
+    pub fn apply_reload(
+        &self,
+        shared: &SharedConfig,
+        cli_debug: bool,
+        cli_verbose: bool,
+        cli_port: Option<u16>,
+        cli_bind: Option<String>,
+    ) -> Result<usize> {
+        let new_config = self.reload(cli_debug, cli_verbose, cli_port, cli_bind)?;
+        let old_maps = shared.load().model_map.len();
+        shared.store(Arc::new(new_config));
+        Ok(old_maps)
     }
 }
 
@@ -1622,5 +1721,177 @@ mod tests {
         assert_eq!(config.get_upstream_type("cf"), UpstreamType::OpenAI);
         assert_eq!(config.upstreams["foo"].base_url, "http://foo:3");
         assert_eq!(config.upstreams["default"].base_url, "http://localhost:11434");
+    }
+
+    // COR-16: one atomic config snapshot for startup, SIGHUP and the watcher
+    // =========================================================================
+
+    /// Create a unique temp env file for a test.
+    fn temp_env_file(label: &str, contents: &str) -> PathBuf {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("nexus-cfg-{label}-{}-{n}.env", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn startup_and_reload_share_the_same_precedence() {
+        // Regression: startup used to give the process env precedence while
+        // reload overlaid the file on top of it (file won). Same source now.
+        let path = temp_env_file("precedence", "PORT=8000\nUPSTREAM_BASE_URL=http://file\n");
+        let mut base = HashMap::new();
+        base.insert("UPSTREAM_BASE_URL".to_string(), "http://process".to_string());
+        base.insert("PORT".to_string(), "9000".to_string());
+
+        let source = ConfigSource::from_parts(base, Some(path.clone()), Some(path.clone()));
+
+        let startup = source.load().unwrap();
+        assert_eq!(startup.port, 9000, "process env wins at startup");
+        assert_eq!(startup.base_url, "http://process");
+
+        let reloaded = source.reload(false, false, None, None).unwrap();
+        assert_eq!(reloaded.port, 9000, "reload must not flip precedence (.env used to win)");
+        assert_eq!(reloaded.base_url, "http://process");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reload_drops_keys_deleted_from_the_env_file() {
+        let path = temp_env_file(
+            "deleted",
+            "UPSTREAM_BASE_URL=http://file\nMODEL_MAP_CLAUDE_OPUS_4_6=default:m\n",
+        );
+        let source =
+            ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+        assert!(source.load().unwrap().model_map.contains_key("claude-opus-4-6"));
+
+        // The operator removes the mapping from the file.
+        std::fs::write(&path, "UPSTREAM_BASE_URL=http://file\n").unwrap();
+
+        let reloaded = source.reload(false, false, None, None).unwrap();
+        assert!(
+            !reloaded.model_map.contains_key("claude-opus-4-6"),
+            "keys deleted from the file must not survive via the process environment"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_reload_keeps_the_active_config() {
+        let path = temp_env_file("invalid", "UPSTREAM_BASE_URL=http://file\nPORT=9001\n");
+        let source =
+            ConfigSource::from_parts(HashMap::new(), Some(path.clone()), Some(path.clone()));
+
+        let shared: SharedConfig =
+            Arc::new(arc_swap::ArcSwap::from_pointee(source.load().unwrap()));
+        let before = shared.load_full();
+        assert_eq!(before.port, 9001);
+
+        // Break the file: no UPSTREAM_BASE_URL anywhere -> the candidate is invalid.
+        std::fs::write(&path, "PORT=9002\n").unwrap();
+        assert!(source.apply_reload(&shared, false, false, None, None).is_err());
+
+        let after = shared.load_full();
+        assert!(Arc::ptr_eq(&before, &after), "a failed reload must not swap the active snapshot");
+        assert_eq!(after.port, 9001, "the previous complete config stays active");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_bind_addr_warning_is_buffered_for_later() {
+        // COR-27: warnings emitted while building config must not be lost before
+        // the tracing subscriber exists; they are buffered and flushed after init.
+        let _ = crate::diag::take_buffered(); // start from an empty thread buffer
+        let mut map = make_test_map();
+        map.insert("BIND_ADDR".to_string(), "not-an-ip".to_string());
+
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.bind_addr, "127.0.0.1");
+
+        let buffered = crate::diag::take_buffered();
+        assert!(
+            buffered.iter().any(|message| message.contains("Invalid BIND_ADDR")),
+            "warning must be buffered, got {buffered:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_upstream_type_warning_is_buffered() {
+        let _ = crate::diag::take_buffered();
+        let mut map = make_test_map();
+        map.insert("NEXUS_UPSTREAM_TYPE".to_string(), "bogus".to_string());
+
+        let config = Config::from_map(&map).unwrap();
+        assert_eq!(config.upstream_type, UpstreamType::NIM);
+
+        let buffered = crate::diag::take_buffered();
+        assert!(
+            buffered.iter().any(|message| message.contains("Invalid NEXUS_UPSTREAM_TYPE")),
+            "warning must be buffered, got {buffered:?}"
+        );
+    }
+
+    // =========================================================================
+    // COR-28: dotted model ids in MODEL_MAP_* keys
+    // =========================================================================
+
+    #[test]
+    fn model_map_key_encodes_dotted_ids() {
+        let mut map = make_test_map();
+        map.insert("MODEL_MAP_CLAUDE_2__1".to_string(), "default:legacy-model".to_string());
+        let config = Config::from_map(&map).unwrap();
+        assert!(
+            config.model_map.contains_key("claude-2.1"),
+            "dotted model id must be representable, got {:?}",
+            config.model_map.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn model_map_collision_is_deterministic_and_prefers_canonical() {
+        let mut map = make_test_map();
+        map.insert("MODEL_MAP_CLAUDE_2.1".to_string(), "default:from-literal-dot".to_string());
+        map.insert("MODEL_MAP_CLAUDE_2__1".to_string(), "default:from-canonical".to_string());
+        let config = Config::from_map(&map).unwrap();
+        let route = config.model_map.get("claude-2.1").expect("route");
+        assert_eq!(
+            route.target_model, "from-canonical",
+            "the canonical encoding must win over a literal-dot alias"
+        );
+    }
+
+    #[test]
+    fn model_map_key_round_trips() {
+        for id in [
+            "claude-2.1",
+            "claude-2-1",
+            "claude-opus-4-6",
+            "claude-3.5-sonnet-20241022",
+            "claude-instant-1.2",
+        ] {
+            let encoded = encode_model_map_key(id);
+            assert_eq!(
+                decode_model_map_key(&encoded),
+                id,
+                "round-trip failed for {id} ({encoded})"
+            );
+        }
+    }
+
+    #[test]
+    fn model_map_encodings_do_not_collide() {
+        let dotted = encode_model_map_key("claude-2.1");
+        let dashed = encode_model_map_key("claude-2-1");
+        assert_ne!(dotted, dashed, "dot and dash must not share an encoding");
+        assert_eq!(dotted, "claude_2__1");
+        assert_eq!(dashed, "claude_2_1");
+        // Legacy keys keep decoding exactly as before.
+        assert_eq!(decode_model_map_key("CLAUDE_OPUS_4_6"), "claude-opus-4-6");
     }
 }
