@@ -1475,6 +1475,336 @@ mod first_byte_retry_policy_tests {
     }
 }
 
+/// COR-30: the retry loop itself, not just the classifier. These drive the real
+/// `resilient_send`/`resilient_send_raw` against a wiremock upstream and count the
+/// HTTP requests that actually arrived, so a regression that re-enters the backoff
+/// loop for a permanent 404/410 fails here regardless of timing.
+///
+/// A 404/410 case finishes in ONE round-trip (that is the fix), so it costs no
+/// backoff time. The 5xx/429 cases keep their existing budgets (already bounded);
+/// their backoff is short enough for a test. Attempt bounds come from the loop's
+/// own counters, and `cor30_retry_policy_is_bounded_by_attempts_not_time` proves
+/// the policy terminates from the counters alone.
+#[cfg(test)]
+mod cor30_permanent_error_tests {
+    use std::sync::Arc;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::{resilient_send, resilient_send_raw};
+    use crate::models::openai::OpenAIRequest;
+    use crate::proxy::classify::{classify_error, delay_with_jitter, ErrorClass};
+    use crate::proxy::concurrency::CircuitBreakerMap;
+
+    fn req(model: &str) -> OpenAIRequest {
+        OpenAIRequest {
+            model: model.to_string(),
+            messages: vec![],
+            max_tokens: Some(64),
+            temperature: None,
+            top_p: None,
+            stop: None,
+            stream: None,
+            stream_options: None,
+            tools: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
+            chat_template_kwargs: None,
+            reasoning_effort: None,
+            thinking: None,
+            response_format: None,
+            top_k: None,
+            metadata: None,
+            context_management: None,
+        }
+    }
+
+    fn config(base_url: &str) -> crate::config::Config {
+        let mut config = crate::config::Config::minimal_for_tests();
+        config.upstreams.insert(
+            "default".to_string(),
+            crate::config::UpstreamConfig {
+                base_url: base_url.to_string(),
+                api_key: None,
+                upstream_type: None,
+            },
+        );
+        config
+    }
+
+    fn headers() -> crate::proxy::headers::ClientHeaders {
+        crate::proxy::headers::ClientHeaders::from_headers(&axum::http::HeaderMap::new())
+    }
+
+    fn breaker() -> crate::proxy::concurrency::CircuitBreaker {
+        Arc::new(CircuitBreakerMap::new(false, 10, 60))
+    }
+
+    /// Run with FALLBACK_MODELS set (or unset). Serialized on TEST_ENV_MUTEX because
+    /// the env var is process-global.
+    async fn with_fallbacks<F, Fut>(value: Option<&str>, f: F)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let _guard =
+            crate::proxy::TEST_ENV_MUTEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = std::env::var("FALLBACK_MODELS").ok();
+        match value {
+            Some(v) => std::env::set_var("FALLBACK_MODELS", v),
+            None => std::env::remove_var("FALLBACK_MODELS"),
+        }
+        f().await;
+        match prev {
+            Some(p) => std::env::set_var("FALLBACK_MODELS", p),
+            None => std::env::remove_var("FALLBACK_MODELS"),
+        }
+    }
+
+    /// Mount a mock that always answers `status` with `body`, then run `send`.
+    async fn run_case<F, Fut>(
+        status: u16,
+        body: &str,
+        fallbacks: Option<&str>,
+        send: F,
+    ) -> MockServer
+    where
+        F: FnOnce(crate::config::Config) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_string(body)
+                    .insert_header("content-type", "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let config = config(&server.uri());
+        with_fallbacks(fallbacks, || send(config)).await;
+        server
+    }
+
+    /// Requests the upstream actually received.
+    async fn received(server: &MockServer) -> usize {
+        server.received_requests().await.map(|r| r.len()).unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn cor30_404_fails_fast_without_retrying() {
+        let server = run_case(404, "404 page not found", None, |config| async move {
+            let mut r = req("gone-model");
+            let err = resilient_send(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("404 must fail");
+            assert!(err.to_string().contains("Fatal"), "got: {err}");
+        })
+        .await;
+        assert_eq!(received(&server).await, 1, "a 404 must never be retried on the same target");
+    }
+
+    #[tokio::test]
+    async fn cor30_410_fails_fast_without_retrying() {
+        let server = run_case(410, "410 Gone: model retired", None, |config| async move {
+            let mut r = req("retired-model");
+            let err = resilient_send(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("410 must fail");
+            assert!(err.to_string().contains("Fatal"), "got: {err}");
+        })
+        .await;
+        assert_eq!(received(&server).await, 1, "a 410 must never be retried on the same target");
+    }
+
+    #[tokio::test]
+    async fn cor30_404_with_retryable_wording_is_not_retried() {
+        // The exact regression: a body with retryable wording used to put the 404
+        // back into the backoff loop.
+        let server =
+            run_case(404, "model temporarily unavailable, try again", None, |config| async move {
+                let mut r = req("gone-model");
+                let _ = resilient_send(
+                    &reqwest::Client::new(),
+                    &config,
+                    &mut r,
+                    "default",
+                    &breaker(),
+                    &headers(),
+                )
+                .await
+                .expect_err("404 must fail");
+            })
+            .await;
+        assert_eq!(received(&server).await, 1, "a 404 with retryable wording is still permanent");
+    }
+
+    #[tokio::test]
+    async fn cor30_404_skips_to_the_fallback_exactly_once() {
+        let server =
+            run_case(404, "404 page not found", Some("healthy-fallback"), |config| async move {
+                let mut r = req("gone-model");
+                let _ = resilient_send(
+                    &reqwest::Client::new(),
+                    &config,
+                    &mut r,
+                    "default",
+                    &breaker(),
+                    &headers(),
+                )
+                .await
+                .expect_err("the fallback also 404s here");
+                assert_eq!(r.model, "healthy-fallback", "the request moved to the fallback target");
+            })
+            .await;
+        // primary (404) -> the single configured fallback (404) -> Fatal.
+        // No retry of either target, and no second jump (none configured).
+        assert_eq!(received(&server).await, 2, "404 must make exactly ONE fallback jump");
+    }
+
+    #[tokio::test]
+    async fn cor30_streaming_404_is_not_retried() {
+        let server = run_case(404, "404 page not found", None, |config| async move {
+            let mut r = req("gone-model");
+            let _ = resilient_send_raw(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("404 must fail");
+        })
+        .await;
+        assert_eq!(received(&server).await, 1, "the streaming path must fail fast on 404 too");
+    }
+
+    #[tokio::test]
+    async fn cor30_500_still_retries_the_same_target() {
+        let server = run_case(500, "internal server error", None, |config| async move {
+            let mut r = req("flaky-model");
+            let _ = resilient_send(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("500 exhausts its budget");
+        })
+        .await;
+        assert_eq!(received(&server).await, 3, "500 keeps its 3-attempt retry budget");
+    }
+
+    #[tokio::test]
+    async fn cor30_429_still_retries_the_same_target() {
+        let server = run_case(429, "plain rate limit message", None, |config| async move {
+            let mut r = req("busy-model");
+            let err = resilient_send(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("429 exhausts its budget");
+            // The Retryable exhaustion path, NOT the Fatal one: 429 keeps its
+            // retry semantics (max_retries=1 means one attempt in the loop's
+            // off-by-one accounting, unchanged by COR-30).
+            assert!(err.to_string().contains("after 1 retries"), "got: {err}");
+            assert!(!err.to_string().contains("Fatal"), "429 must never become Fatal");
+        })
+        .await;
+        assert_eq!(received(&server).await, 1, "429 budget is bounded (1 attempt)");
+    }
+
+    #[tokio::test]
+    async fn cor30_429_with_not_found_body_stays_retryable() {
+        // Existing invariant (M5-style guard): the status wins on 429 even when the
+        // body says "not found". COR-30 must not narrow this to a Fatal.
+        let server = run_case(429, "service not found in registry", None, |config| async move {
+            let mut r = req("busy-model");
+            let err = resilient_send(
+                &reqwest::Client::new(),
+                &config,
+                &mut r,
+                "default",
+                &breaker(),
+                &headers(),
+            )
+            .await
+            .expect_err("429 exhausts its budget");
+            assert!(!err.to_string().contains("Fatal"), "429 + 'not found' must stay Retryable");
+        })
+        .await;
+        assert_eq!(received(&server).await, 1, "bounded: the status guard still applies");
+    }
+
+    /// COR-30: the attempt count is bounded by the classifiers' own budgets, not
+    /// by elapsed time. Drive the exact decision the retry loop makes (classify ->
+    /// retry while `attempt < max_retries`, else stop) with a REAL error body and
+    /// count iterations; no sleeps, no clock.
+    #[test]
+    fn cor30_retry_policy_is_bounded_by_attempts_not_time() {
+        fn attempts_until_terminal(status: u16, body: &str) -> u32 {
+            let upstream = crate::proxy::error_types::parse_upstream_error(status, body);
+            let class = classify_error(&upstream);
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match class {
+                    // Mirrors retry.rs: `if attempt >= max_retries { give up }`.
+                    ErrorClass::Retryable { max_retries, .. } if attempt < max_retries => {}
+                    _ => return attempt,
+                }
+            }
+        }
+
+        // Permanent statuses terminate on the first attempt, whatever the body says.
+        assert_eq!(attempts_until_terminal(404, "404 page not found"), 1);
+        assert_eq!(attempts_until_terminal(404, "model temporarily unavailable"), 1);
+        assert_eq!(attempts_until_terminal(410, "410 Gone: model retired"), 1);
+
+        // Transient statuses keep their bounded budgets (503 has the largest).
+        assert!(attempts_until_terminal(500, "internal error") >= 2);
+        assert!(attempts_until_terminal(503, "service unavailable") >= 2);
+        assert!(attempts_until_terminal(429, "rate limited") >= 1);
+        // 503 is the longest budget in classify_by_status; nothing exceeds it.
+        let worst = attempts_until_terminal(503, "service unavailable");
+        for (status, body) in [(500u16, "boom"), (502, "bad gateway"), (529, "overloaded")] {
+            assert!(attempts_until_terminal(status, body) <= worst);
+        }
+
+        // The backoff for the bounded budget is finite too: it grows, caps, and stops.
+        // (Sleeps happen only on attempts 1..worst, never on the terminal attempt.)
+        let total: u64 = (1..worst).map(|attempt| delay_with_jitter(5000, attempt)).sum();
+        assert!(total < 120_000, "bounded backoff, not a ~3 minute permanent retry");
+    }
+}
+
 #[cfg(test)]
 mod per_model_cb_tests {
     use crate::circuit_breaker::CircuitState;

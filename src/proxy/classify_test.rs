@@ -321,6 +321,64 @@ fn l2_408_is_retryable() {
 }
 
 // ═══════════════════════════════════════════════════════════════
+// COR-30: 404/410 are permanent for the target
+// ═══════════════════════════════════════════════════════════════
+
+#[test]
+fn cor30_404_is_fatal_even_with_retryable_wording() {
+    // "temporarily unavailable"/"try again"/capacity wording used to reroute a 404
+    // into the Retryable branch, so the SAME dead model was retried with growing
+    // backoff (~3 minutes in the field). The status is authoritative: a missing
+    // model or endpoint cannot heal by waiting.
+    for body in [
+        "model temporarily unavailable, try again",
+        "service unavailable while loading model",
+        "capacity exceeded, try again",
+        "maximum context length exceeded", // fixable wording must not rescue a 404 either
+    ] {
+        let class = classify_error(&make_error(404, body));
+        assert!(
+            matches!(class, ErrorClass::Fatal { .. }),
+            "COR-30: 404 + '{body}' must be Fatal, got {class:?}"
+        );
+    }
+}
+
+#[test]
+fn cor30_404_not_found_body_is_fatal() {
+    // The real NIM answer for an unmapped model id is a plain-text router 404.
+    let class = classify_error(&make_error(404, "404 page not found"));
+    assert!(matches!(class, ErrorClass::Fatal { .. }), "got {class:?}");
+}
+
+#[test]
+fn cor30_410_is_fatal_even_with_retryable_wording() {
+    // A retired model answers 410 Gone; it never comes back, whatever the body says.
+    for body in ["410 Gone: model retired", "temporarily unavailable, try again"] {
+        let class = classify_error(&make_error(410, body));
+        assert!(
+            matches!(class, ErrorClass::Fatal { .. }),
+            "COR-30: 410 + '{body}' must be Fatal, got {class:?}"
+        );
+    }
+}
+
+#[test]
+fn cor30_rate_limit_and_5xx_keep_the_status_guard() {
+    // The existing invariant must survive COR-30: on 429/5xx the status wins over
+    // "not found"/fatal wording in the body, so they stay Retryable.
+    for status in [429u16, 500, 502, 503, 504, 529] {
+        for body in ["not found", "model not found"] {
+            let class = classify_error(&make_error(status, body));
+            assert!(
+                matches!(class, ErrorClass::Retryable { .. }),
+                "status {status} + '{body}' must stay Retryable, got {class:?}"
+            );
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
 // Edge Cases
 // ═══════════════════════════════════════════════════════════════
 
