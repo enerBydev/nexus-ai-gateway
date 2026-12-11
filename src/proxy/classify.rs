@@ -222,6 +222,27 @@ pub(crate) fn classify_error(upstream: &UpstreamError) -> ErrorClass {
     }
 
     // ╔══════════════════════════════════════════════════════════╗
+    // ║ COR-30: 404/410 are permanent for THIS target          ║
+    // ║                                                         ║
+    // ║ A missing model/endpoint (404) or a retired model (410) ║
+    // ║ never heals by waiting. The body may still contain      ║
+    // ║ retryable-looking wording ("temporarily unavailable",   ║
+    // ║ "try again", NIM's router "404 page not found") or      ║
+    // ║ fixable-looking token words; matching those patterns     ║
+    // ║ used to route the error into the Retryable branch, which ║
+    // ║ burned the full backoff budget on the same dead model    ║
+    // ║ (~3 minutes with CC's own retries on top). The status    ║
+    // ║ is authoritative, like the 429/5xx guard above.          ║
+    // ║                                                         ║
+    // ║ The retry layer may still jump ONCE to a fallback target ║
+    // ║ (is_fallback_eligible_status keeps 404/410 eligible): a  ║
+    // ║ different model CAN fix "this model is gone".            ║
+    // ╚══════════════════════════════════════════════════════════╝
+    if matches!(status, 404 | 410) {
+        return ErrorClass::Fatal { reason: "model/endpoint not found (404/410) (COR-30)" };
+    }
+
+    // ╔══════════════════════════════════════════════════════════╗
     // ║ NON-RETRYABLE STATUS (4xx mostly)                       ║
     // ║ L1 content patterns apply fully here.                   ║
     // ║ FATAL_PATTERNS are safe to apply on 4xx.                ║
